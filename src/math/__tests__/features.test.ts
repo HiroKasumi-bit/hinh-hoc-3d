@@ -1,10 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { parseSmartInput } from '../parser';
-import { evalDerivative2D, findFunctionIntersections2D } from '../geometry2d';
+import {
+  evalDerivative2D,
+  findFunctionIntersections2D,
+  findScene2DIntersections,
+  resolvePoints2D,
+} from '../geometry2d';
 import {
   clampAndSnapXY,
+  findScene3DIntersections,
   intersectRayHorizontalPlaneZ,
+  intersectTwoLinear3D,
   pickMagneticPoint3D,
+  resolvePoints3D,
 } from '../geometry3d';
 import { useGeometryStore } from '../../store/useGeometryStore';
 import { solveVietnameseMathProblem } from '../../../functions/_lib/problemEngine';
@@ -295,5 +303,97 @@ describe('GeoGebra 3D Solids, Oxyz Semicolons, Function Calculus & Problem Secur
     expect(useGeometryStore.getState().pointDragMode3D).toBe('z');
     useGeometryStore.getState().selectItem({ domain: '3d', type: 'point', id: p2 });
     expect(useGeometryStore.getState().pointDragMode3D).toBe('xy');
+  });
+
+  it('detects exact 3D & 2D segment intersections (even off-grid or elevated) and dynamically tracks vertices', () => {
+    // 1. Coplanar 3D diagonals on irregular quad (intersection is off 0.5 grid!)
+    const idA = useGeometryStore.getState().addPoint3D(0, 0, 0, 'A');
+    const idB = useGeometryStore.getState().addPoint3D(3, 0, 0, 'B');
+    const idC = useGeometryStore.getState().addPoint3D(4, 3, 0, 'C');
+    const idD = useGeometryStore.getState().addPoint3D(0, 2, 0, 'D');
+    useGeometryStore.setState({
+      selection: [
+        { domain: '3d', type: 'point', id: idA },
+        { domain: '3d', type: 'point', id: idC },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('3d');
+    useGeometryStore.setState({
+      selection: [
+        { domain: '3d', type: 'point', id: idB },
+        { domain: '3d', type: 'point', id: idD },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('3d');
+
+    const st3 = useGeometryStore.getState().scene3d;
+    const map3 = resolvePoints3D(st3.points, st3.planes, {});
+    const inters3 = findScene3DIntersections(st3, map3);
+    expect(inters3.length).toBe(1);
+    // Line AC: y = 0.75x; Line BD: y = 2 - (2/3)x -> 17/12 x = 2 -> x = 24/17 ≈ 1.4118, y = 18/17 ≈ 1.0588
+    expect(inters3[0].pos[0]).toBeCloseTo(24 / 17, 4);
+    expect(inters3[0].pos[1]).toBeCloseTo(18 / 17, 4);
+    expect(inters3[0].pos[2]).toBeCloseTo(0, 5);
+    expect(inters3[0].pointRefQuad).toHaveLength(4);
+
+    // Add dynamic computed intersection point O
+    const oId = useGeometryStore
+      .getState()
+      .addIntersectionPoint3D(inters3[0].pos, inters3[0].label, inters3[0].pointRefQuad);
+    // Calling again at same spot deduplicates and returns same id
+    expect(
+      useGeometryStore
+        .getState()
+        .addIntersectionPoint3D(inters3[0].pos, inters3[0].label, inters3[0].pointRefQuad)
+    ).toBe(oId);
+
+    // Move C to (3, 2, 0) making ABCD a rectangle 3x2 -> intersection O must move dynamically to (1.5, 1, 0)!
+    useGeometryStore.getState().updatePoint3DCoords(idC, [3, 2, 0]);
+    const st3Moved = useGeometryStore.getState().scene3d;
+    const map3Moved = resolvePoints3D(st3Moved.points, st3Moved.planes, {});
+    const oPosMoved = map3Moved.get(oId)!;
+    expect(oPosMoved[0]).toBeCloseTo(1.5, 4);
+    expect(oPosMoved[1]).toBeCloseTo(1, 4);
+
+    // Skew 3D lines return null; elevated intersecting diagonals at z=3 work accurately
+    expect(intersectTwoLinear3D([0, 0, 0], [2, 0, 0], true, [1, -1, 2], [1, 1, 2], true)).toBeNull();
+    const elevated = intersectTwoLinear3D([0, 0, 3], [2, 2, 3], true, [2, 0, 3], [0, 2, 3], true);
+    expect(elevated).toEqual([1, 1, 3]);
+
+    // 2. ContextActionBar 1-click intersection from 2 selected 3D segments
+    const segIds = useGeometryStore.getState().scene3d.segments.map((s) => s.id);
+    useGeometryStore.setState({
+      selection: segIds.map((id) => ({ domain: '3d', type: 'segment', id })),
+    });
+    const ptCountBefore = useGeometryStore.getState().scene3d.points.length;
+    useGeometryStore.getState().createLinesIntersectionFromSelection('3d');
+    // Already exists at (1.5, 1, 0), so no duplicate added!
+    expect(useGeometryStore.getState().scene3d.points.length).toBe(ptCountBefore);
+
+    // 3. 2D segment intersection + dynamic tracking
+    const p2A = useGeometryStore.getState().addPoint2D(0, 0, 'A');
+    const p2B = useGeometryStore.getState().addPoint2D(4, 0, 'B');
+    const p2C = useGeometryStore.getState().addPoint2D(4, 2, 'C');
+    const p2D = useGeometryStore.getState().addPoint2D(0, 2, 'D');
+    useGeometryStore.setState({
+      selection: [
+        { domain: '2d', type: 'point', id: p2A },
+        { domain: '2d', type: 'point', id: p2C },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('2d');
+    useGeometryStore.setState({
+      selection: [
+        { domain: '2d', type: 'point', id: p2B },
+        { domain: '2d', type: 'point', id: p2D },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('2d');
+    const st2 = useGeometryStore.getState().scene2d;
+    const map2 = resolvePoints2D(st2.points, st2.lines);
+    const inters2 = findScene2DIntersections(st2, map2);
+    expect(inters2.length).toBe(1);
+    expect(inters2[0].pos[0]).toBeCloseTo(2, 4);
+    expect(inters2[0].pos[1]).toBeCloseTo(1, 4);
   });
 });

@@ -1,4 +1,4 @@
-import type { Line2D, Point2D, Vec2 } from '../types/geometry';
+import type { Line2D, Point2D, Polygon2D, Segment2D, Vec2 } from '../types/geometry';
 import { compileExpression } from './parser';
 
 export function dist2D(a: Vec2, b: Vec2): number {
@@ -43,6 +43,159 @@ export function intersectLines2D(
   const x = (l1.b * l2.c - l2.b * l1.c) / det;
   const y = (l2.a * l1.c - l1.a * l2.c) / det;
   return [x, y];
+}
+
+export function intersectTwoLinear2D(
+  a1: Vec2,
+  a2: Vec2,
+  isSegA: boolean,
+  b1: Vec2,
+  b2: Vec2,
+  isSegB: boolean
+): Vec2 | null {
+  const ux = a2[0] - a1[0];
+  const uy = a2[1] - a1[1];
+  const vx = b2[0] - b1[0];
+  const vy = b2[1] - b1[1];
+  const denom = ux * vy - uy * vx;
+  if (Math.abs(denom) < 1e-9) return null;
+  const dx = b1[0] - a1[0];
+  const dy = b1[1] - a1[1];
+  const s = (dx * vy - dy * vx) / denom;
+  const t = (dx * uy - dy * ux) / denom;
+  if (isSegA && (s < -0.02 || s > 1.02)) return null;
+  if (isSegB && (t < -0.02 || t > 1.02)) return null;
+  return [a1[0] + s * ux, a1[1] + s * uy];
+}
+
+export interface Intersection2DCandidate {
+  key: string;
+  pos: Vec2;
+  label: string;
+  pointRefQuad?: [string, string, string, string];
+}
+
+export function findScene2DIntersections(
+  scene: {
+    points: Point2D[];
+    segments: Segment2D[];
+    lines: Line2D[];
+    polygons: Polygon2D[];
+  },
+  ptMap: Map<string, Vec2>
+): Intersection2DCandidate[] {
+  const ptNameById = new Map(scene.points.map((p) => [p.id, p.name]));
+  type Item2D = {
+    key: string;
+    label: string;
+    p1: Vec2;
+    p2: Vec2;
+    isSeg: boolean;
+    p1Id?: string;
+    p2Id?: string;
+  };
+  const items: Item2D[] = [];
+  const seenSegPairs = new Set<string>();
+
+  for (const seg of scene.segments) {
+    if (!seg.visible) continue;
+    const p1 = ptMap.get(seg.p1Id);
+    const p2 = ptMap.get(seg.p2Id);
+    if (!p1 || !p2) continue;
+    const pk = seg.p1Id < seg.p2Id ? `${seg.p1Id}|${seg.p2Id}` : `${seg.p2Id}|${seg.p1Id}`;
+    seenSegPairs.add(pk);
+    items.push({
+      key: `seg:${seg.id}`,
+      label: seg.name || `${ptNameById.get(seg.p1Id) ?? ''}${ptNameById.get(seg.p2Id) ?? ''}`,
+      p1,
+      p2,
+      isSeg: true,
+      p1Id: seg.p1Id,
+      p2Id: seg.p2Id,
+    });
+  }
+
+  for (const line of scene.lines) {
+    if (!line.visible) continue;
+    if (line.p1Id && line.p2Id) {
+      const p1 = ptMap.get(line.p1Id);
+      const p2 = ptMap.get(line.p2Id);
+      if (p1 && p2) {
+        items.push({
+          key: `line:${line.id}`,
+          label: line.name,
+          p1,
+          p2,
+          isSeg: false,
+          p1Id: line.p1Id,
+          p2Id: line.p2Id,
+        });
+        continue;
+      }
+    }
+    const eq = resolveLine2D(line, ptMap);
+    const norm = Math.hypot(eq.a, eq.b);
+    if (norm > 1e-8) {
+      const x0 = (-eq.a * eq.c) / (norm * norm);
+      const y0 = (-eq.b * eq.c) / (norm * norm);
+      items.push({
+        key: `line:${line.id}`,
+        label: line.name,
+        p1: [x0, y0],
+        p2: [x0 - eq.b, y0 + eq.a],
+        isSeg: false,
+      });
+    }
+  }
+
+  for (const poly of scene.polygons) {
+    if (!poly.visible) continue;
+    for (let i = 0; i < poly.pointIds.length; i++) {
+      const id1 = poly.pointIds[i];
+      const id2 = poly.pointIds[(i + 1) % poly.pointIds.length];
+      const pk = id1 < id2 ? `${id1}|${id2}` : `${id2}|${id1}`;
+      if (seenSegPairs.has(pk)) continue;
+      seenSegPairs.add(pk);
+      const p1 = ptMap.get(id1);
+      const p2 = ptMap.get(id2);
+      if (!p1 || !p2) continue;
+      items.push({
+        key: `edge:${pk}`,
+        label: `${ptNameById.get(id1) ?? ''}${ptNameById.get(id2) ?? ''}`,
+        p1,
+        p2,
+        isSeg: true,
+        p1Id: id1,
+        p2Id: id2,
+      });
+    }
+  }
+
+  const results: Intersection2DCandidate[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    for (let j = i + 1; j < items.length; j++) {
+      const b = items[j];
+      if (
+        (a.p1Id && (a.p1Id === b.p1Id || a.p1Id === b.p2Id)) ||
+        (a.p2Id && (a.p2Id === b.p1Id || a.p2Id === b.p2Id))
+      ) {
+        continue;
+      }
+      const pos = intersectTwoLinear2D(a.p1, a.p2, a.isSeg, b.p1, b.p2, b.isSeg);
+      if (!pos || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) continue;
+      if (Math.abs(pos[0]) > 200 || Math.abs(pos[1]) > 200) continue;
+      if (results.some((r) => dist2D(r.pos, pos) < 0.04)) continue;
+      results.push({
+        key: `${a.key}__${b.key}`,
+        pos,
+        label: `${a.label} ∩ ${b.label}`,
+        pointRefQuad:
+          a.p1Id && a.p2Id && b.p1Id && b.p2Id ? [a.p1Id, a.p2Id, b.p1Id, b.p2Id] : undefined,
+      });
+    }
+  }
+  return results;
 }
 
 export function angle3Points2D(a: Vec2, vertex: Vec2, c: Vec2): number {
@@ -163,6 +316,17 @@ export function resolvePoints2D(points: Point2D[], lines: Line2D[]): Map<string,
           if (pt && line) {
             const resolvedLine = resolveLine2D(line, map);
             map.set(p.id, footPointOnLine2D(pt, resolvedLine));
+          }
+          break;
+        }
+        case 'intersectLines': {
+          const a1 = map.get(p.computed.refs[0]);
+          const a2 = map.get(p.computed.refs[1]);
+          const b1 = map.get(p.computed.refs[2]);
+          const b2 = map.get(p.computed.refs[3]);
+          if (a1 && a2 && b1 && b2) {
+            const q = intersectTwoLinear2D(a1, a2, false, b1, b2, false);
+            if (q) map.set(p.id, q);
           }
           break;
         }

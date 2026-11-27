@@ -86,6 +86,7 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
   const createReflectAcrossPlaneFromSelection = useGeometryStore((s) => s.createReflectAcrossPlaneFromSelection);
   const createDistanceMeasureFromSelection = useGeometryStore((s) => s.createDistanceMeasureFromSelection);
   const createAngleMeasureFromSelection = useGeometryStore((s) => s.createAngleMeasureFromSelection);
+  const createLinesIntersectionFromSelection = useGeometryStore((s) => s.createLinesIntersectionFromSelection);
   const createPlanesIntersectionFromSelection = useGeometryStore((s) => s.createPlanesIntersectionFromSelection);
   const createPolygon2DFromSelection = useGeometryStore((s) => s.createPolygon2DFromSelection);
   const createCircle2DFromSelection = useGeometryStore((s) => s.createCircle2DFromSelection);
@@ -261,6 +262,8 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
       );
     } else if (pts.length > 3) {
       actions.push({ label: `Tạo đa giác (${pts.length} đỉnh)`, onClick: () => createPolygon2DFromSelection(), accent: true });
+    } else if (linesOrSegs.length === 2) {
+      actions.push({ label: 'Chấm giao điểm', onClick: () => createLinesIntersectionFromSelection('2d'), accent: true });
     }
   } else {
     if (pts.length === 2 && planes.length === 0) {
@@ -290,7 +293,8 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
       );
     } else if (linesOrSegs.length === 2) {
       actions.push(
-        { label: 'Khoảng cách chéo nhau', onClick: () => createDistanceMeasureFromSelection('3d'), accent: true },
+        { label: 'Chấm giao điểm', onClick: () => createLinesIntersectionFromSelection('3d'), accent: true },
+        { label: 'Khoảng cách chéo nhau', onClick: () => createDistanceMeasureFromSelection('3d') },
         { label: 'Đo góc 2 đường', onClick: () => createAngleMeasureFromSelection('3d') }
       );
     } else if (linesOrSegs.length === 1 && planes.length === 1) {

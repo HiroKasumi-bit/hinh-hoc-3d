@@ -1,4 +1,4 @@
-import type { Plane3D, Point3D, Polyhedron3D, Vec3 } from '../types/geometry';
+import type { Line3D, Plane3D, Point3D, Polyhedron3D, Segment3D, Vec3 } from '../types/geometry';
 import { formatNum } from './geometry2d';
 import { safeEval } from './parser';
 
@@ -555,6 +555,17 @@ export function resolvePoints3D(
           }
           break;
         }
+        case 'intersectLines': {
+          const a1 = map.get(refs[0]);
+          const a2 = map.get(refs[1]);
+          const b1 = map.get(refs[2]);
+          const b2 = map.get(refs[3]);
+          if (a1 && a2 && b1 && b2) {
+            const q = intersectTwoLinear3D(a1, a2, false, b1, b2, false, 0.25);
+            if (q) map.set(p.id, q);
+          }
+          break;
+        }
       }
     }
   }
@@ -711,4 +722,202 @@ export function clampAndSnapXY(x: number, y: number, snapToGrid: boolean): [numb
     return [Math.round(cx * 2) / 2, Math.round(cy * 2) / 2];
   }
   return [Number(cx.toFixed(2)), Number(cy.toFixed(2))];
+}
+
+/**
+ * Exact intersection of two 3D segments or infinite lines.
+ * Returns the intersection point if they are coplanar (within `tol`) and intersect within segment bounds.
+ */
+export function intersectTwoLinear3D(
+  a1: Vec3,
+  a2: Vec3,
+  isSegA: boolean,
+  b1: Vec3,
+  b2: Vec3,
+  isSegB: boolean,
+  tol = 0.08
+): Vec3 | null {
+  const u = sub3(a2, a1);
+  const v = sub3(b2, b1);
+  const u2 = dot3(u, u);
+  const v2 = dot3(v, v);
+  if (u2 < 1e-10 || v2 < 1e-10) return null;
+
+  const res = skewLinesDistance(a1, u, b1, v);
+  if (res.isParallel || res.distance > tol) return null;
+
+  const s = dot3(sub3(res.h1, a1), u) / u2;
+  const t = dot3(sub3(res.h2, b1), v) / v2;
+  if (isSegA && (s < -0.02 || s > 1.02)) return null;
+  if (isSegB && (t < -0.02 || t > 1.02)) return null;
+
+  const pt = midpoint3(res.h1, res.h2);
+  if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) || !Number.isFinite(pt[2])) return null;
+  return pt;
+}
+
+export interface Intersection3DCandidate {
+  key: string;
+  pos: Vec3;
+  label: string;
+  pointRefQuad?: [string, string, string, string];
+}
+
+interface Linear3DItem {
+  key: string;
+  label: string;
+  p1: Vec3;
+  p2: Vec3;
+  isSeg: boolean;
+  p1Id?: string;
+  p2Id?: string;
+}
+
+/**
+ * Find all geometric intersections between visible 3D segments, lines, and polyhedron edges.
+ */
+export function findScene3DIntersections(
+  scene: {
+    points: Point3D[];
+    segments: Segment3D[];
+    lines: Line3D[];
+    polyhedra: Polyhedron3D[];
+  },
+  ptMap: Map<string, Vec3>
+): Intersection3DCandidate[] {
+  const ptNameById = new Map(scene.points.map((p) => [p.id, p.name]));
+  const items: Linear3DItem[] = [];
+  const seenSegPairs = new Set<string>();
+
+  for (const seg of scene.segments) {
+    if (!seg.visible) continue;
+    const p1 = ptMap.get(seg.p1Id);
+    const p2 = ptMap.get(seg.p2Id);
+    if (!p1 || !p2) continue;
+    const pairKey = seg.p1Id < seg.p2Id ? `${seg.p1Id}|${seg.p2Id}` : `${seg.p2Id}|${seg.p1Id}`;
+    seenSegPairs.add(pairKey);
+    items.push({
+      key: `seg:${seg.id}`,
+      label: seg.name || `${ptNameById.get(seg.p1Id) ?? ''}${ptNameById.get(seg.p2Id) ?? ''}`,
+      p1,
+      p2,
+      isSeg: true,
+      p1Id: seg.p1Id,
+      p2Id: seg.p2Id,
+    });
+  }
+
+  for (const line of scene.lines) {
+    if (!line.visible) continue;
+    if (line.p1Id && line.p2Id) {
+      const p1 = ptMap.get(line.p1Id);
+      const p2 = ptMap.get(line.p2Id);
+      if (p1 && p2) {
+        items.push({
+          key: `line:${line.id}`,
+          label: line.name,
+          p1,
+          p2,
+          isSeg: false,
+          p1Id: line.p1Id,
+          p2Id: line.p2Id,
+        });
+      }
+    } else if (len3(line.dir) > 1e-6) {
+      items.push({
+        key: `line:${line.id}`,
+        label: line.name,
+        p1: line.point,
+        p2: add3(line.point, line.dir),
+        isSeg: false,
+      });
+    }
+  }
+
+  for (const poly of scene.polyhedra) {
+    if (!poly.visible) continue;
+    for (const face of poly.faces) {
+      for (let i = 0; i < face.length; i++) {
+        const id1 = face[i];
+        const id2 = face[(i + 1) % face.length];
+        const pairKey = id1 < id2 ? `${id1}|${id2}` : `${id2}|${id1}`;
+        if (seenSegPairs.has(pairKey)) continue;
+        seenSegPairs.add(pairKey);
+        const p1 = ptMap.get(id1);
+        const p2 = ptMap.get(id2);
+        if (!p1 || !p2) continue;
+        items.push({
+          key: `edge:${pairKey}`,
+          label: `${ptNameById.get(id1) ?? ''}${ptNameById.get(id2) ?? ''}`,
+          p1,
+          p2,
+          isSeg: true,
+          p1Id: id1,
+          p2Id: id2,
+        });
+      }
+    }
+  }
+
+  const results: Intersection3DCandidate[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const a = items[i];
+    for (let j = i + 1; j < items.length; j++) {
+      const b = items[j];
+      // Skip pairs that already share an endpoint vertex (they meet at that vertex)
+      if (
+        (a.p1Id && (a.p1Id === b.p1Id || a.p1Id === b.p2Id)) ||
+        (a.p2Id && (a.p2Id === b.p1Id || a.p2Id === b.p2Id))
+      ) {
+        continue;
+      }
+      const pos = intersectTwoLinear3D(a.p1, a.p2, a.isSeg, b.p1, b.p2, b.isSeg, 0.08);
+      if (!pos) continue;
+      if (Math.abs(pos[0]) > 25 || Math.abs(pos[1]) > 25 || Math.abs(pos[2]) > 25) continue;
+      // Deduplicate nearly coinciding intersection points
+      if (results.some((r) => dist3(r.pos, pos) < 0.05)) continue;
+      results.push({
+        key: `${a.key}__${b.key}`,
+        pos,
+        label: `${a.label} ∩ ${b.label}`,
+        pointRefQuad:
+          a.p1Id && a.p2Id && b.p1Id && b.p2Id ? [a.p1Id, a.p2Id, b.p1Id, b.p2Id] : undefined,
+      });
+    }
+  }
+  return results;
+}
+
+export function pickMagneticIntersection3D(params: {
+  candidates: Array<{ cand: Intersection3DCandidate; screenX: number; screenY: number }>;
+  pointerX: number;
+  pointerY: number;
+  rawGroundPos?: Vec3 | null;
+  isTouch?: boolean;
+}): Intersection3DCandidate | null {
+  const { candidates, pointerX, pointerY, rawGroundPos, isTouch = false } = params;
+  const maxScreenR = isTouch ? 36 : 26;
+
+  let best: Intersection3DCandidate | null = null;
+  let bestPx = maxScreenR;
+  for (const item of candidates) {
+    const dPx = Math.hypot(item.screenX - pointerX, item.screenY - pointerY);
+    if (dPx <= bestPx) {
+      bestPx = dPx;
+      best = item.cand;
+    }
+  }
+  if (best) return best;
+
+  if (rawGroundPos) {
+    let bestWorldDist = 0.48;
+    for (const item of candidates) {
+      const dW = dist3(item.cand.pos, rawGroundPos);
+      if (dW <= bestWorldDist) {
+        bestWorldDist = dW;
+        best = item.cand;
+      }
+    }
+  }
+  return best;
 }

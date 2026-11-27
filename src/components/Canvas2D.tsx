@@ -10,10 +10,12 @@ import {
   distPointToLine2D,
   evalDerivative2D,
   findFunctionIntersections2D,
+  findScene2DIntersections,
   formatNum,
   polygonArea2D,
   resolveLine2D,
   resolvePoints2D,
+  type Intersection2DCandidate,
 } from '../math/geometry2d';
 import type { Vec2 } from '../types/geometry';
 
@@ -45,6 +47,7 @@ export const Canvas2D: React.FC = () => {
   const selection = useGeometryStore((s) => s.selection);
   const pendingIds = useGeometryStore((s) => s.pendingIds);
   const handleCanvas2DClick = useGeometryStore((s) => s.handleCanvas2DClick);
+  const addIntersectionPoint2D = useGeometryStore((s) => s.addIntersectionPoint2D);
   const movePoint2D = useGeometryStore((s) => s.movePoint2D);
   const pushHistory = useGeometryStore((s) => s.pushHistory);
 
@@ -77,6 +80,18 @@ export const Canvas2D: React.FC = () => {
     () => resolvePoints2D(scene2d.points, scene2d.lines),
     [scene2d.points, scene2d.lines]
   );
+
+  const openIntersections2D = useMemo(() => {
+    const all = findScene2DIntersections(scene2d, ptMap);
+    return all.filter((cand) => {
+      for (const p of scene2d.points) {
+        if (!p.visible) continue;
+        const pos = ptMap.get(p.id) ?? [p.x, p.y];
+        if (dist2D(pos, cand.pos) < 0.06) return false;
+      }
+      return true;
+    });
+  }, [scene2d, ptMap]);
 
   // Resize observer
   useEffect(() => {
@@ -174,6 +189,23 @@ export const Canvas2D: React.FC = () => {
       return best;
     },
     [scene2d.functions, sliderScope, worldToScreen]
+  );
+
+  const findIntersectionSnap2D = useCallback(
+    (sx: number, sy: number): Intersection2DCandidate | null => {
+      let best: Intersection2DCandidate | null = null;
+      let bestDist = 18;
+      for (const inter of openIntersections2D) {
+        const [ix, iy] = worldToScreen(inter.pos[0], inter.pos[1]);
+        const d = Math.hypot(ix - sx, iy - sy);
+        if (d <= bestDist) {
+          bestDist = d;
+          best = inter;
+        }
+      }
+      return best;
+    },
+    [openIntersections2D, worldToScreen]
   );
 
   // ==================== MAIN CANVAS RENDER ====================
@@ -884,6 +916,39 @@ export const Canvas2D: React.FC = () => {
       }
     }
 
+    // 11a. Live 2D segment/line intersection magnetic targets when placing points or constructing
+    if (activeTool2D !== 'select' && openIntersections2D.length > 0) {
+      const hoverScreen = hoverWorld ? worldToScreen(hoverWorld[0], hoverWorld[1]) : null;
+      const snappedInter = hoverScreen && dragRef.current.kind === 'none'
+        ? findIntersectionSnap2D(hoverScreen[0], hoverScreen[1])
+        : null;
+      for (const inter of openIntersections2D) {
+        const [ix, iy] = worldToScreen(inter.pos[0], inter.pos[1]);
+        const isHov = snappedInter?.key === inter.key;
+        ctx.save();
+        if (isHov) {
+          ctx.beginPath();
+          ctx.arc(ix, iy, 13, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(124, 58, 237, 0.22)';
+          ctx.fill();
+          ctx.strokeStyle = '#7C3AED';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(ix, iy, isHov ? 5.5 : 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#7C3AED';
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.6;
+        ctx.fill();
+        ctx.stroke();
+        if (isHov) {
+          drawBadge(ctx, `✦ ${inter.label}`, ix, iy - 18, '#7C3AED', isDark);
+        }
+        ctx.restore();
+      }
+    }
+
     // 11b. Live 2D function curve snap & coordinate drop-lines on hover
     if (!hoverPointId && hoverWorld && dragRef.current.kind === 'none' && scene2d.functions.length > 0) {
       const [, cursorSy] = worldToScreen(hoverWorld[0], hoverWorld[1]);
@@ -1020,6 +1085,8 @@ export const Canvas2D: React.FC = () => {
     worldToScreen,
     screenToWorld,
     findCurveSnap,
+    openIntersections2D,
+    findIntersectionSnap2D,
   ]);
 
   // ==================== POINTER EVENTS ====================
@@ -1086,6 +1153,17 @@ export const Canvas2D: React.FC = () => {
       }
     }
 
+    if (activeTool2D !== 'select') {
+      const interHit = findIntersectionSnap2D(sx, sy);
+      if (interHit) {
+        const ptId = addIntersectionPoint2D(interHit.pos, interHit.label, interHit.pointRefQuad);
+        if (activeTool2D !== 'point') {
+          handleCanvas2DClick(interHit.pos, ptId, undefined);
+        }
+        return;
+      }
+    }
+
     const hitLine = findHitLine(sx, sy);
     handleCanvas2DClick(resolveClickCoord(sx, sy, hitPt), hitPt ?? undefined, hitLine ?? undefined);
   };
@@ -1147,6 +1225,16 @@ export const Canvas2D: React.FC = () => {
     }
 
     if (!d.moved && (d.kind === 'pan' || d.kind === 'point')) {
+      if (activeTool2D !== 'select') {
+        const interHit = findIntersectionSnap2D(sx, sy);
+        if (interHit) {
+          const ptId = addIntersectionPoint2D(interHit.pos, interHit.label, interHit.pointRefQuad);
+          if (activeTool2D !== 'point') {
+            handleCanvas2DClick(interHit.pos, ptId, undefined);
+          }
+          return;
+        }
+      }
       const hitPt = findHitPoint(sx, sy);
       const hitLine = findHitLine(sx, sy);
       handleCanvas2DClick(resolveClickCoord(sx, sy, hitPt), hitPt ?? undefined, hitLine ?? undefined);

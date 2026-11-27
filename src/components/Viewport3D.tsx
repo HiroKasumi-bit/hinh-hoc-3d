@@ -20,12 +20,14 @@ import {
   cross3,
   dist3,
   distPointToPlane,
+  findScene3DIntersections,
   footPointOnPlane,
   intersectRayHorizontalPlaneZ,
   intersectSpherePlane,
   len3,
   mathToScene,
   normalize3,
+  pickMagneticIntersection3D,
   pickMagneticPoint3D,
   planeBasis,
   planeFrom3Points,
@@ -36,6 +38,7 @@ import {
   skewLinesDistance,
   slicePolyhedronByPlane,
   sub3,
+  type Intersection3DCandidate,
 } from '../math/geometry3d';
 import type {
   CameraPreset3D,
@@ -484,8 +487,9 @@ const PolyhedronRenderer: React.FC<{
   globalOpacity: number;
   isDark: boolean;
   isSelected: boolean;
+  interactive: boolean;
   onSelect: (multi: boolean) => void;
-}> = ({ poly, ptMap, autoDashedGlobal, globalOpacity, isDark, isSelected, onSelect }) => {
+}> = ({ poly, ptMap, autoDashedGlobal, globalOpacity, isDark, isSelected, interactive, onSelect }) => {
   const { camera } = useThree();
   const lastCamDir = useRef(new THREE.Vector3(99, 99, 99));
   const [hiddenMask, setHiddenMask] = useState<string>('');
@@ -541,10 +545,14 @@ const PolyhedronRenderer: React.FC<{
     <group>
       <mesh
         geometry={faceGeometry}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(e.shiftKey || e.ctrlKey || e.metaKey);
-        }}
+        onClick={
+          interactive
+            ? (e) => {
+                e.stopPropagation();
+                onSelect(e.shiftKey || e.ctrlKey || e.metaKey);
+              }
+            : undefined
+        }
       >
         <meshStandardMaterial
           color={poly.color}
@@ -673,8 +681,9 @@ const Plane3DRenderer: React.FC<{
   plane: Plane3D;
   ptMap: Map<string, Vec3>;
   isSelected: boolean;
+  interactive: boolean;
   onSelect: (multi: boolean) => void;
-}> = ({ plane, ptMap, isSelected, onSelect }) => {
+}> = ({ plane, ptMap, isSelected, interactive, onSelect }) => {
   const eq = useMemo(() => resolvePlaneEq(plane, ptMap), [plane, ptMap]);
   if (!eq) return null;
 
@@ -716,10 +725,14 @@ const Plane3DRenderer: React.FC<{
     <group>
       <mesh
         geometry={quadGeo}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(e.shiftKey || e.ctrlKey || e.metaKey);
-        }}
+        onClick={
+          interactive
+            ? (e) => {
+                e.stopPropagation();
+                onSelect(e.shiftKey || e.ctrlKey || e.metaKey);
+              }
+            : undefined
+        }
       >
         <meshStandardMaterial
           color={plane.color}
@@ -1249,6 +1262,7 @@ const ConstructionPreview3D: React.FC<{
   closedBase3D: string[];
   ptMap: Map<string, Vec3>;
   hoveredPointId: string | null;
+  hoveredIntersection: Intersection3DCandidate | null;
   hoverGroundPos: Vec3 | null;
   snapToGrid: boolean;
   isDark: boolean;
@@ -1260,6 +1274,7 @@ const ConstructionPreview3D: React.FC<{
   closedBase3D,
   ptMap,
   hoveredPointId,
+  hoveredIntersection,
   hoverGroundPos,
   snapToGrid,
   isDark,
@@ -1304,7 +1319,7 @@ const ConstructionPreview3D: React.FC<{
   useEffect(() => () => snapBaseFillGeo?.dispose(), [snapBaseFillGeo]);
 
   const groundRingPts = useMemo(() => {
-    if (activeTool3D === 'select' || !hoverGroundPos || hoveredPointId) return null;
+    if (activeTool3D === 'select' || !hoverGroundPos || hoveredPointId || hoveredIntersection) return null;
     const pts: Array<[number, number, number]> = [];
     const r = 0.22;
     for (let i = 0; i <= 20; i++) {
@@ -1312,11 +1327,15 @@ const ConstructionPreview3D: React.FC<{
       pts.push(mathToScene([hoverGroundPos[0] + r * Math.cos(t), hoverGroundPos[1] + r * Math.sin(t), 0.015]));
     }
     return pts;
-  }, [activeTool3D, hoverGroundPos, hoveredPointId]);
+  }, [activeTool3D, hoverGroundPos, hoveredPointId, hoveredIntersection]);
 
   if (activeTool3D === 'select') return null;
 
-  const targetPos: Vec3 | null = hoveredPointId ? ptMap.get(hoveredPointId) ?? hoverGroundPos : hoverGroundPos;
+  const targetPos: Vec3 | null = hoveredIntersection
+    ? hoveredIntersection.pos
+    : hoveredPointId
+    ? ptMap.get(hoveredPointId) ?? hoverGroundPos
+    : hoverGroundPos;
 
   const renderToolPreview = () => {
     // 0. GeoGebra 2-Click Tetrahedron & Cube Previews
@@ -1771,6 +1790,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
   const extrudePolyhedronToSolid = useGeometryStore((s) => s.extrudePolyhedronToSolid);
   const selectItem = useGeometryStore((s) => s.selectItem);
   const addPoint3D = useGeometryStore((s) => s.addPoint3D);
+  const addIntersectionPoint3D = useGeometryStore((s) => s.addIntersectionPoint3D);
   const updatePoint3DCoords = useGeometryStore((s) => s.updatePoint3DCoords);
   const updatePoints3DZBulk = useGeometryStore((s) => s.updatePoints3DZBulk);
   const pushHistory = useGeometryStore((s) => s.pushHistory);
@@ -1781,6 +1801,9 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
   const [hitboxHoverPointId, setHitboxHoverPointId] = useState<string | null>(null);
   const [magneticHoverPointId, setMagneticHoverPointId] = useState<string | null>(null);
   const hoveredPointId = hitboxHoverPointId ?? magneticHoverPointId;
+  const [hitboxHoverInter, setHitboxHoverInter] = useState<Intersection3DCandidate | null>(null);
+  const [magneticHoverInter, setMagneticHoverInter] = useState<Intersection3DCandidate | null>(null);
+  const hoveredIntersection = hitboxHoverInter ?? magneticHoverInter;
   const [hoverGroundPos, setHoverGroundPos] = useState<Vec3 | null>(null);
 
   const isPolygonClosingReady =
@@ -1795,6 +1818,8 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     setHoverGroundPos(null);
     setMagneticHoverPointId(null);
     setHitboxHoverPointId(null);
+    setHitboxHoverInter(null);
+    setMagneticHoverInter(null);
     return () => {
       document.body.style.cursor = 'auto';
     };
@@ -1814,6 +1839,19 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     () => resolvePoints3D(scene3d.points, scene3d.planes, sliderScope),
     [scene3d.points, scene3d.planes, sliderScope]
   );
+
+  // All 3D segment / line / polyhedron-edge intersections that do not yet have a point sitting on them
+  const openIntersections3D = useMemo(() => {
+    const all = findScene3DIntersections(scene3d, ptMap);
+    return all.filter((cand) => {
+      for (const p of scene3d.points) {
+        if (!p.visible) continue;
+        const pos = ptMap.get(p.id) ?? [p.x, p.y, p.z];
+        if (dist3(pos, cand.pos) < 0.06) return false;
+      }
+      return true;
+    });
+  }, [scene3d, ptMap]);
 
   const raycastHorizontalPlaneXY = useCallback(
     (clientX: number, clientY: number, planeZ: number): [number, number] | null => {
@@ -2115,6 +2153,42 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     });
   };
 
+  // Screen-space + un-snapped world magnetic picker for 3D line/segment/edge intersections
+  const findMagneticIntersectionFromEvent = (
+    nativeEvent: PointerEvent,
+    rawGroundPos?: Vec3 | null
+  ): Intersection3DCandidate | null => {
+    if (openIntersections3D.length === 0) return null;
+    const rect = gl.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const pointerX = nativeEvent.clientX - rect.left;
+    const pointerY = nativeEvent.clientY - rect.top;
+    const projectedList = openIntersections3D.map((cand) => {
+      const projected = new THREE.Vector3(...mathToScene(cand.pos)).project(camera);
+      return {
+        cand,
+        screenX: ((projected.x + 1) / 2) * rect.width,
+        screenY: ((-projected.y + 1) / 2) * rect.height,
+      };
+    });
+    return pickMagneticIntersection3D({
+      candidates: projectedList,
+      pointerX,
+      pointerY,
+      rawGroundPos,
+      isTouch: nativeEvent.pointerType === 'touch',
+    });
+  };
+
+  const handleIntersection3DClick = (inter: Intersection3DCandidate, nativeEvent: PointerEvent) => {
+    const ptId = addIntersectionPoint3D(inter.pos, inter.label, inter.pointRefQuad);
+    setHitboxHoverInter(null);
+    setMagneticHoverInter(null);
+    if (activeTool3D === 'point') return;
+    const dragTarget = handlePoint3DClick(ptId, false);
+    if (dragTarget) attachCreateZDrag(dragTarget, nativeEvent, false);
+  };
+
   // Ground plane interaction for both 'point' tool and all 3D construction tools!
   const handleGroundPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (activeTool3D === 'select') return;
@@ -2123,6 +2197,13 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
 
     const rawMath = sceneToMath([e.point.x, e.point.y, e.point.z]);
     const rawGroundPos: Vec3 = [rawMath[0], rawMath[1], 0];
+
+    // Priority #1: snap onto exact 3D segment/line/edge intersection BEFORE grid snap!
+    const interHit = hitboxHoverInter ?? findMagneticIntersectionFromEvent(e.nativeEvent, rawGroundPos);
+    if (interHit) {
+      handleIntersection3DClick(interHit, e.nativeEvent);
+      return;
+    }
 
     if (activeTool3D === 'point') {
       const x = snapGroundVal(rawMath[0]);
@@ -2154,10 +2235,18 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     if (activeTool3D === 'select') return;
     const rawMath = sceneToMath([e.point.x, e.point.y, e.point.z]);
     const rawGroundPos: Vec3 = [rawMath[0], rawMath[1], 0];
-    const magId = findMagneticPointFromEvent(e.nativeEvent, rawGroundPos);
-    setMagneticHoverPointId(magId);
-    if (!hitboxHoverPointId) {
-      document.body.style.cursor = magId ? 'pointer' : 'crosshair';
+    const interHit = findMagneticIntersectionFromEvent(e.nativeEvent, rawGroundPos);
+    if (interHit) {
+      setMagneticHoverInter(interHit);
+      setMagneticHoverPointId(null);
+      document.body.style.cursor = 'pointer';
+    } else {
+      setMagneticHoverInter(null);
+      const magId = findMagneticPointFromEvent(e.nativeEvent, rawGroundPos);
+      setMagneticHoverPointId(magId);
+      if (!hitboxHoverPointId && !hitboxHoverInter) {
+        document.body.style.cursor = magId ? 'pointer' : 'crosshair';
+      }
     }
     setHoverGroundPos([snapGroundVal(rawMath[0]), snapGroundVal(rawMath[1]), 0]);
   };
@@ -2171,6 +2260,26 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
   ) => {
     if (e.nativeEvent.button !== 0 && e.nativeEvent.pointerType === 'mouse') return;
     e.stopPropagation();
+
+    // If an open intersection is right under the pointer (e.g. an off-center point E sits nearby), prefer the exact crossing!
+    if (activeTool3D !== 'select') {
+      const interHit = findMagneticIntersectionFromEvent(e.nativeEvent);
+      if (interHit && dist3(interHit.pos, pos) > 0.06) {
+        const rect = gl.domElement.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const px = e.nativeEvent.clientX - rect.left;
+          const py = e.nativeEvent.clientY - rect.top;
+          const pInter = new THREE.Vector3(...mathToScene(interHit.pos)).project(camera);
+          const pPt = new THREE.Vector3(...mathToScene(pos)).project(camera);
+          const dInter = Math.hypot(((pInter.x + 1) / 2) * rect.width - px, ((-pInter.y + 1) / 2) * rect.height - py);
+          const dPt = Math.hypot(((pPt.x + 1) / 2) * rect.width - px, ((-pPt.y + 1) / 2) * rect.height - py);
+          if (dInter <= dPt + 6) {
+            handleIntersection3DClick(interHit, e.nativeEvent);
+            return;
+          }
+        }
+      }
+    }
 
     // Construction tools: register click immediately on pointerdown so it NEVER drops!
     if (activeTool3D !== 'select' && activeTool3D !== 'point') {
@@ -2311,6 +2420,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
           onPointerOut={() => {
             setHoverGroundPos(null);
             setMagneticHoverPointId(null);
+            setMagneticHoverInter(null);
           }}
         >
           <planeGeometry args={[28, 28]} />
@@ -2326,6 +2436,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         closedBase3D={closedBase3D}
         ptMap={ptMap}
         hoveredPointId={hoveredPointId}
+        hoveredIntersection={hoveredIntersection}
         hoverGroundPos={hoverGroundPos}
         snapToGrid={view.snapToGrid}
         isDark={isDark}
@@ -2335,6 +2446,59 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
           }
         }}
       />
+
+      {/* Interactive 3D Intersection Snap Targets (works floating at any z & on mobile taps!) */}
+      {activeTool3D !== 'select' &&
+        openIntersections3D.map((inter) => {
+          const isHov = hoveredIntersection?.key === inter.key;
+          return (
+            <group key={inter.key} position={mathToScene(inter.pos)}>
+              <mesh
+                onPointerOver={(e) => {
+                  e.stopPropagation();
+                  setHitboxHoverInter(inter);
+                  document.body.style.cursor = 'pointer';
+                }}
+                onPointerOut={() => {
+                  setHitboxHoverInter((cur) => (cur?.key === inter.key ? null : cur));
+                  document.body.style.cursor = 'auto';
+                }}
+                onPointerDown={(e) => {
+                  if (e.nativeEvent.button !== 0 && e.nativeEvent.pointerType === 'mouse') return;
+                  e.stopPropagation();
+                  handleIntersection3DClick(inter, e.nativeEvent);
+                }}
+              >
+                <sphereGeometry args={[0.38, 14, 14]} />
+                <meshBasicMaterial transparent opacity={0} depthWrite={false} />
+              </mesh>
+              {/* Subtle magnetic target dot so user sees exact crossing point immediately */}
+              <mesh>
+                <sphereGeometry args={[isHov ? 0.125 : 0.068, 14, 14]} />
+                <meshStandardMaterial
+                  color="#7C3AED"
+                  emissive="#A855F7"
+                  emissiveIntensity={isHov ? 0.85 : 0.35}
+                  transparent
+                  opacity={isHov ? 1 : 0.65}
+                />
+              </mesh>
+              {isHov && (
+                <>
+                  <mesh>
+                    <sphereGeometry args={[0.25, 16, 16]} />
+                    <meshBasicMaterial color="#A855F7" transparent opacity={0.35} depthWrite={false} />
+                  </mesh>
+                  <Label3D position={[0, 0.36, 0]}>
+                    <span className="pointer-events-none select-none whitespace-nowrap rounded bg-[#7C3AED] px-2 py-0.5 text-[10.5px] font-bold text-white shadow-md">
+                      ✦ Giao điểm {inter.label}
+                    </span>
+                  </Label3D>
+                </>
+              )}
+            </group>
+          );
+        })}
 
       {/* Active live XY / Z guide crosshairs, rail & ground drop-line */}
       {zHud && <ZElevationGuide hud={zHud} isDark={isDark} />}
@@ -2366,6 +2530,12 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
             globalOpacity={view.globalFaceOpacity}
             isDark={isDark}
             isSelected={selection.some((x) => x.domain === '3d' && x.type === 'polyhedron' && x.id === poly.id)}
+            interactive={
+              activeTool3D === 'select' ||
+              activeTool3D === 'net' ||
+              activeTool3D === 'extrudePyramid' ||
+              activeTool3D === 'extrudePrism'
+            }
             onSelect={(multi) => {
               if (activeTool3D === 'net') {
                 createNetForPolyhedron(poly.id);
@@ -2419,6 +2589,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
               plane={pl}
               ptMap={ptMap}
               isSelected={selection.some((x) => x.domain === '3d' && x.type === 'plane' && x.id === pl.id)}
+              interactive={activeTool3D === 'select' || activeTool3D === 'distance' || activeTool3D === 'angle'}
               onSelect={(multi) => selectItem({ domain: '3d', type: 'plane', id: pl.id }, multi)}
             />
           )
@@ -2463,10 +2634,14 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
               dashed={seg.style === 'dashed'}
               dashSize={0.2}
               gapSize={0.13}
-              onClick={(e) => {
-                e.stopPropagation();
-                selectItem({ domain: '3d', type: 'segment', id: seg.id }, e.shiftKey || e.ctrlKey || e.metaKey);
-              }}
+              onClick={
+                activeTool3D === 'select' || activeTool3D === 'distance' || activeTool3D === 'angle'
+                  ? (e) => {
+                      e.stopPropagation();
+                      selectItem({ domain: '3d', type: 'segment', id: seg.id }, e.shiftKey || e.ctrlKey || e.metaKey);
+                    }
+                  : undefined
+              }
             />
             {seg.showLength && view.showLabels && (
               <Label3D position={mathToScene([mid[0], mid[1], mid[2] + 0.16])}>
@@ -2510,10 +2685,14 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
             dashed={line.dashed}
             dashSize={0.22}
             gapSize={0.14}
-            onClick={(e) => {
-              e.stopPropagation();
-              selectItem({ domain: '3d', type: 'line', id: line.id }, e.shiftKey || e.ctrlKey || e.metaKey);
-            }}
+            onClick={
+              activeTool3D === 'select' || activeTool3D === 'distance' || activeTool3D === 'angle'
+                ? (e) => {
+                    e.stopPropagation();
+                    selectItem({ domain: '3d', type: 'line', id: line.id }, e.shiftKey || e.ctrlKey || e.metaKey);
+                  }
+                : undefined
+            }
           />
         );
       })}

@@ -30,13 +30,22 @@ import {
 } from '../types/shortcuts';
 import { EMPTY_SCENE_2D, EMPTY_SCENE_3D, THPT_PRESETS } from '../presets/thptPresets';
 import { compileExpression, parseSmartInput } from '../math/parser';
-import { formatNum, lineFrom2Points2D, resolvePoints2D } from '../math/geometry2d';
+import {
+  dist2D,
+  formatNum,
+  intersectLines2D,
+  intersectTwoLinear2D,
+  lineFrom2Points2D,
+  resolveLine2D,
+  resolvePoints2D,
+} from '../math/geometry2d';
 import {
   add3,
   centroid3,
   cross3,
   dist3,
   formatPlaneEq,
+  intersectTwoLinear3D,
   intersectTwoPlanes,
   len3,
   normalize3,
@@ -168,6 +177,11 @@ interface GeometryStore {
 
   // 2D Interactive Operations
   addPoint2D: (x: number, y: number, name?: string) => string;
+  addIntersectionPoint2D: (
+    pos: Vec2,
+    label?: string,
+    pointRefQuad?: [string, string, string, string]
+  ) => string;
   movePoint2D: (id: string, x: number, y: number) => void;
   handleCanvas2DClick: (worldPos: Vec2, hitPointId?: string, hitLineId?: string) => void;
   addSpecialTriangleCenter2D: (kind: 'centroid' | 'orthocenter' | 'circumcenter' | 'incenter', pIds: [string, string, string]) => void;
@@ -179,6 +193,11 @@ interface GeometryStore {
 
   // 3D Interactive Operations
   addPoint3D: (x: number, y: number, z: number, name?: string, skipHistory?: boolean) => string;
+  addIntersectionPoint3D: (
+    pos: Vec3,
+    label?: string,
+    pointRefQuad?: [string, string, string, string]
+  ) => string;
   updatePoint3DCoords: (id: string, coords: Vec3) => void;
   updatePoints3DZBulk: (updates: Array<{ id: string; z: number }>) => void;
   handlePoint3DClick: (pointId: string, multi?: boolean) => Construction3DDragTarget | null;
@@ -217,6 +236,7 @@ interface GeometryStore {
   createReflectAcrossPlaneFromSelection: () => void;
   createDistanceMeasureFromSelection: (domain: '2d' | '3d') => void;
   createAngleMeasureFromSelection: (domain: '2d' | '3d') => void;
+  createLinesIntersectionFromSelection: (domain: '2d' | '3d') => void;
   createPlanesIntersectionFromSelection: () => void;
   createPolygon2DFromSelection: () => void;
   createCircle2DFromSelection: () => void;
@@ -1001,6 +1021,43 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
     return id;
   },
 
+  addIntersectionPoint2D: (pos, label, pointRefQuad) => {
+    const state = get();
+    const ptMap = resolvePoints2D(state.scene2d.points, state.scene2d.lines);
+    for (const p of state.scene2d.points) {
+      if (!p.visible) continue;
+      const cur = ptMap.get(p.id) ?? [p.x, p.y];
+      if (dist2D(cur, pos) < 0.06) {
+        set({ selection: [{ domain: '2d', type: 'point', id: p.id }] });
+        return p.id;
+      }
+    }
+    const id = uid('p2');
+    const ptName = nextPointName(state.scene2d.points, ['O', 'I', 'E', 'F', 'K', 'M', 'N', 'P', 'Q']);
+    get().pushHistory();
+    set((s) => ({
+      selection: [{ domain: '2d', type: 'point', id }],
+      scene2d: {
+        ...s.scene2d,
+        points: [
+          ...s.scene2d.points,
+          {
+            id,
+            name: ptName,
+            x: Number(pos[0].toFixed(4)),
+            y: Number(pos[1].toFixed(4)),
+            color: '#7C3AED',
+            visible: true,
+            showLabel: true,
+            computed: pointRefQuad ? { kind: 'intersectLines', refs: pointRefQuad } : undefined,
+          },
+        ],
+      },
+      toast: { text: `Đã chấm giao điểm ${ptName}${label ? ` (${label})` : ''}`, tone: 'success' },
+    }));
+    return id;
+  },
+
   movePoint2D: (id, x, y) =>
     set((s) => ({
       scene2d: {
@@ -1282,6 +1339,45 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
         ...s.scene3d,
         points: [...s.scene3d.points, { id, name: ptName, x, y, z, color: '#D93829', visible: true, showLabel: true }],
       },
+    }));
+    return id;
+  },
+
+  addIntersectionPoint3D: (pos, label, pointRefQuad) => {
+    const state = get();
+    const scope = Object.fromEntries(state.sliders.map((sl) => [sl.name, sl.value]));
+    const ptMap = resolvePoints3D(state.scene3d.points, state.scene3d.planes, scope);
+    for (const p of state.scene3d.points) {
+      if (!p.visible) continue;
+      const cur = ptMap.get(p.id) ?? [p.x, p.y, p.z];
+      if (dist3(cur, pos) < 0.06) {
+        set({ selection: [{ domain: '3d', type: 'point', id: p.id }] });
+        return p.id;
+      }
+    }
+    const id = uid('p3');
+    const ptName = nextPointName(state.scene3d.points, ['O', 'I', 'E', 'F', 'K', 'M', 'N', 'P', 'Q']);
+    get().pushHistory();
+    set((s) => ({
+      selection: [{ domain: '3d', type: 'point', id }],
+      scene3d: {
+        ...s.scene3d,
+        points: [
+          ...s.scene3d.points,
+          {
+            id,
+            name: ptName,
+            x: Number(pos[0].toFixed(4)),
+            y: Number(pos[1].toFixed(4)),
+            z: Number(pos[2].toFixed(4)),
+            color: '#7C3AED',
+            visible: true,
+            showLabel: true,
+            computed: pointRefQuad ? { kind: 'intersectLines', refs: pointRefQuad } : undefined,
+          },
+        ],
+      },
+      toast: { text: `Đã chấm giao điểm ${ptName}${label ? ` (${label})` : ''}`, tone: 'success' },
     }));
     return id;
   },
@@ -2962,6 +3058,77 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
         toast: { text: `Đã đo góc ∠${names}`, tone: 'success' },
       }));
     }
+  },
+
+  createLinesIntersectionFromSelection: (domain) => {
+    const state = get();
+    const sel = state.selection.filter((x) => x.domain === domain && (x.type === 'segment' || x.type === 'line'));
+    if (sel.length < 2) return;
+
+    if (domain === '2d') {
+      const ptMap = resolvePoints2D(state.scene2d.points, state.scene2d.lines);
+      const resolveItem2D = (item: SelectedItem) => {
+        if (item.type === 'segment') {
+          const seg = state.scene2d.segments.find((s) => s.id === item.id);
+          if (!seg) return null;
+          const p1 = ptMap.get(seg.p1Id);
+          const p2 = ptMap.get(seg.p2Id);
+          return p1 && p2 ? { label: seg.name, p1, p2, eq: lineFrom2Points2D(p1, p2), p1Id: seg.p1Id, p2Id: seg.p2Id } : null;
+        }
+        const ln = state.scene2d.lines.find((l) => l.id === item.id);
+        if (!ln) return null;
+        const eq = resolveLine2D(ln, ptMap);
+        const p1 = ln.p1Id ? ptMap.get(ln.p1Id) : undefined;
+        const p2 = ln.p2Id ? ptMap.get(ln.p2Id) : undefined;
+        return { label: ln.name, p1, p2, eq, p1Id: ln.p1Id, p2Id: ln.p2Id };
+      };
+      const a = resolveItem2D(sel[0]);
+      const b = resolveItem2D(sel[1]);
+      if (!a || !b) return;
+      const hit =
+        a.p1 && a.p2 && b.p1 && b.p2
+          ? intersectTwoLinear2D(a.p1, a.p2, false, b.p1, b.p2, false)
+          : intersectLines2D(a.eq, b.eq);
+      if (!hit) {
+        set({ toast: { text: 'Hai đường thẳng song song hoặc trùng nhau (không có giao điểm duy nhất)', tone: 'error' } });
+        return;
+      }
+      const quad: [string, string, string, string] | undefined =
+        a.p1Id && a.p2Id && b.p1Id && b.p2Id ? [a.p1Id, a.p2Id, b.p1Id, b.p2Id] : undefined;
+      get().addIntersectionPoint2D(hit, `${a.label} ∩ ${b.label}`, quad);
+      return;
+    }
+
+    const scope = Object.fromEntries(state.sliders.map((sl) => [sl.name, sl.value]));
+    const ptMap = resolvePoints3D(state.scene3d.points, state.scene3d.planes, scope);
+    const resolveItem3D = (item: SelectedItem) => {
+      if (item.type === 'segment') {
+        const seg = state.scene3d.segments.find((s) => s.id === item.id);
+        if (!seg) return null;
+        const p1 = ptMap.get(seg.p1Id);
+        const p2 = ptMap.get(seg.p2Id);
+        return p1 && p2 ? { label: seg.name, p1, p2, p1Id: seg.p1Id, p2Id: seg.p2Id } : null;
+      }
+      const ln = state.scene3d.lines.find((l) => l.id === item.id);
+      if (!ln) return null;
+      if (ln.p1Id && ln.p2Id) {
+        const p1 = ptMap.get(ln.p1Id);
+        const p2 = ptMap.get(ln.p2Id);
+        if (p1 && p2) return { label: ln.name, p1, p2, p1Id: ln.p1Id, p2Id: ln.p2Id };
+      }
+      return { label: ln.name, p1: ln.point, p2: add3(ln.point, ln.dir) };
+    };
+    const a = resolveItem3D(sel[0]);
+    const b = resolveItem3D(sel[1]);
+    if (!a || !b) return;
+    const hit = intersectTwoLinear3D(a.p1, a.p2, false, b.p1, b.p2, false, 0.12);
+    if (!hit) {
+      set({ toast: { text: 'Hai đường thẳng này song song hoặc chéo nhau (không cắt nhau trong không gian)', tone: 'error' } });
+      return;
+    }
+    const quad: [string, string, string, string] | undefined =
+      a.p1Id && a.p2Id && b.p1Id && b.p2Id ? [a.p1Id, a.p2Id, b.p1Id, b.p2Id] : undefined;
+    get().addIntersectionPoint3D(hit, `${a.label} ∩ ${b.label}`, quad);
   },
 
   createPlanesIntersectionFromSelection: () => {

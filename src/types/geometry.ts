@@ -63,7 +63,8 @@ export interface Point2DComputed {
     | 'orthocenter'
     | 'circumcenter'
     | 'incenter'
-    | 'footLine';
+    | 'footLine'
+    | 'intersectLines';
   refs: string[];
   ratio?: number;
 }
@@ -210,7 +211,8 @@ export interface Point3DComputed {
     | 'footPlane'
     | 'footLine'
     | 'reflectPlane'
-    | 'intersectLinePlane';
+    | 'intersectLinePlane'
+    | 'intersectLines';
   refs: string[];
   ratio?: number;
 }
