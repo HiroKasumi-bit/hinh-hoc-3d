@@ -435,6 +435,139 @@ export function computePolyhedronEdgeVisibility(
   return result;
 }
 
+export interface PolyhedronTriangle {
+  v0: Vec3;
+  v1: Vec3;
+  v2: Vec3;
+}
+
+export function collectPolyhedronTriangles(
+  polyhedra: Polyhedron3D[],
+  ptMap: Map<string, Vec3>,
+  hiddenPolyIds?: Set<string>
+): PolyhedronTriangle[] {
+  const tris: PolyhedronTriangle[] = [];
+  for (const poly of polyhedra) {
+    if (!poly.visible || hiddenPolyIds?.has(poly.id)) continue;
+    for (const face of poly.faces) {
+      const pts = face.map((id) => ptMap.get(id)).filter((v): v is Vec3 => Boolean(v));
+      if (pts.length < 3) continue;
+      for (let i = 1; i < pts.length - 1; i++) {
+        tris.push({ v0: pts[0], v1: pts[i], v2: pts[i + 1] });
+      }
+    }
+  }
+  return tris;
+}
+
+function rayHitsTriangleStrictlyBefore(
+  cameraPos: Vec3,
+  rayDir: Vec3,
+  v0: Vec3,
+  v1: Vec3,
+  v2: Vec3
+): boolean {
+  const e1 = sub3(v1, v0);
+  const e2 = sub3(v2, v0);
+  const pvec = cross3(rayDir, e2);
+  const det = dot3(e1, pvec);
+  if (Math.abs(det) < 1e-10) return false;
+  const invDet = 1 / det;
+  const tvec = sub3(cameraPos, v0);
+  const u = dot3(tvec, pvec) * invDet;
+  if (u < -1e-4 || u > 1 + 1e-4) return false;
+  const qvec = cross3(tvec, e1);
+  const v = dot3(rayDir, qvec) * invDet;
+  if (v < -1e-4 || u + v > 1 + 1e-4) return false;
+  const t = dot3(e2, qvec) * invDet;
+  return t > 1e-3 && t < 0.996;
+}
+
+export function isPointOccludedByTriangles(
+  point: Vec3,
+  cameraMathPos: Vec3,
+  triangles: PolyhedronTriangle[]
+): boolean {
+  if (triangles.length === 0) return false;
+  const rayDir = sub3(point, cameraMathPos);
+  for (let i = 0; i < triangles.length; i++) {
+    const tri = triangles[i];
+    if (rayHitsTriangleStrictlyBefore(cameraMathPos, rayDir, tri.v0, tri.v1, tri.v2)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface SegmentVisibilityRun {
+  p1: Vec3;
+  p2: Vec3;
+  isHidden: boolean;
+}
+
+/**
+ * Splits a 3D segment [p1, p2] into visible (solid) and occluded (dashed) sub-runs
+ * against all visible polyhedra from `cameraMathPos` using Möller–Trumbore ray-triangle occlusion.
+ */
+export function computeSegmentVisibilityRuns(
+  p1: Vec3,
+  p2: Vec3,
+  cameraMathPos: Vec3,
+  triangles: PolyhedronTriangle[]
+): SegmentVisibilityRun[] {
+  if (triangles.length === 0 || dist3(p1, p2) < 1e-6) {
+    return [{ p1, p2, isHidden: false }];
+  }
+
+  const lerpPt = (t: number): Vec3 => [
+    p1[0] + (p2[0] - p1[0]) * t,
+    p1[1] + (p2[1] - p1[1]) * t,
+    p1[2] + (p2[2] - p1[2]) * t,
+  ];
+
+  // Fast path: 5 interior probes handle fully hidden (AC, BD, OS) or fully visible segments in O(5 * #tris)
+  const probeTs = [0.1, 0.3, 0.5, 0.7, 0.9];
+  const probeHidden = probeTs.map((t) => isPointOccludedByTriangles(lerpPt(t), cameraMathPos, triangles));
+  if (probeHidden.every(Boolean)) {
+    return [{ p1, p2, isHidden: true }];
+  }
+  if (probeHidden.every((h) => !h)) {
+    return [{ p1, p2, isHidden: false }];
+  }
+
+  // Mixed visibility (partially hidden behind a polyhedron): sample 24 intervals + 4-step binary boundary refinement
+  const N = 24;
+  const states: boolean[] = [];
+  for (let i = 0; i < N; i++) {
+    states.push(isPointOccludedByTriangles(lerpPt((i + 0.5) / N), cameraMathPos, triangles));
+  }
+
+  const runs: SegmentVisibilityRun[] = [];
+  let runStartT = 0;
+  let curHidden = states[0];
+
+  for (let i = 1; i < N; i++) {
+    if (states[i] !== curHidden) {
+      let lo = (i - 0.5) / N;
+      let hi = (i + 0.5) / N;
+      for (let step = 0; step < 4; step++) {
+        const mid = (lo + hi) / 2;
+        if (isPointOccludedByTriangles(lerpPt(mid), cameraMathPos, triangles) === curHidden) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      const boundaryT = (lo + hi) / 2;
+      runs.push({ p1: lerpPt(runStartT), p2: lerpPt(boundaryT), isHidden: curHidden });
+      runStartT = boundaryT;
+      curHidden = states[i];
+    }
+  }
+  runs.push({ p1: lerpPt(runStartT), p2, isHidden: curHidden });
+  return runs;
+}
+
 /** Volume of a convex polyhedron via signed tetrahedra from centroid */
 export function polyhedronVolume(poly: Polyhedron3D, ptMap: Map<string, Vec3>): number {
   const verts = poly.vertexIds.map((id) => ptMap.get(id)).filter((v): v is Vec3 => Boolean(v));

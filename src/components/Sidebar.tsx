@@ -1147,13 +1147,17 @@ export const Sidebar: React.FC = () => {
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
-                      title="Đổi nét liền / nét đứt"
+                      title="Đổi kiểu nét (Tự động nét đứt khi khuất → Đứt → Liền)"
                       onClick={(e) => { e.stopPropagation(); toggleSegment3DStyle(seg.id); }}
                       className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                        isDark ? 'border-slate-700 text-slate-300' : 'border-slate-200 text-slate-600'
+                        seg.style === 'auto'
+                          ? 'border-[#1D5CE5]/50 bg-[#1D5CE5]/10 text-[#1D5CE5]'
+                          : isDark
+                          ? 'border-slate-700 text-slate-300'
+                          : 'border-slate-200 text-slate-600'
                       }`}
                     >
-                      {seg.style === 'dashed' ? 'Đứt' : 'Liền'}
+                      {seg.style === 'auto' ? 'Tự động' : seg.style === 'dashed' ? 'Đứt' : 'Liền'}
                     </button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); deleteObject('3d', 'segment', seg.id); }} className="rounded p-1 opacity-55 hover:text-red-500 hover:opacity-100">
                       <Trash2 className="h-3.5 w-3.5" />

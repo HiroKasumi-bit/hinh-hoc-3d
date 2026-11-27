@@ -16,7 +16,9 @@ import {
   anglePlanePlaneDeg,
   centroid3,
   clampAndSnapXY,
+  collectPolyhedronTriangles,
   computePolyhedronEdgeVisibility,
+  computeSegmentVisibilityRuns,
   cross3,
   dist3,
   distPointToPlane,
@@ -39,6 +41,8 @@ import {
   slicePolyhedronByPlane,
   sub3,
   type Intersection3DCandidate,
+  type PolyhedronTriangle,
+  type SegmentVisibilityRun,
 } from '../math/geometry3d';
 import type {
   CameraPreset3D,
@@ -584,6 +588,75 @@ const PolyhedronRenderer: React.FC<{
         );
       })}
     </group>
+  );
+};
+
+// ==================== AUTO-OCCLUDED 3D SEGMENT / LINE RENDERER ====================
+
+const OccludedLinear3DRenderer: React.FC<{
+  p1: Vec3;
+  p2: Vec3;
+  mode: 'auto' | 'solid' | 'dashed';
+  autoDashedGlobal: boolean;
+  triangles: PolyhedronTriangle[];
+  color: string;
+  hiddenColor: string;
+  lineWidth: number;
+  hiddenLineWidth: number;
+  dashSize?: number;
+  gapSize?: number;
+  onClick?: (e: ThreeEvent<MouseEvent>) => void;
+}> = ({
+  p1,
+  p2,
+  mode,
+  autoDashedGlobal,
+  triangles,
+  color,
+  hiddenColor,
+  lineWidth,
+  hiddenLineWidth,
+  dashSize = 0.2,
+  gapSize = 0.13,
+  onClick,
+}) => {
+  const { camera } = useThree();
+  const lastCamDir = useRef(new THREE.Vector3(99, 99, 99));
+  const [camTick, setCamTick] = useState(0);
+
+  const shouldComputeAuto = mode === 'auto' && autoDashedGlobal && triangles.length > 0;
+
+  const runs: SegmentVisibilityRun[] = useMemo(() => {
+    if (mode === 'dashed') return [{ p1, p2, isHidden: true }];
+    if (!shouldComputeAuto) return [{ p1, p2, isHidden: false }];
+    const camMathPos: Vec3 = sceneToMath([camera.position.x, camera.position.y, camera.position.z]);
+    return computeSegmentVisibilityRuns(p1, p2, camMathPos, triangles);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p1, p2, mode, shouldComputeAuto, triangles, camTick]);
+
+  useFrame(() => {
+    if (!shouldComputeAuto) return;
+    const dir = camera.position.clone().normalize();
+    if (dir.distanceTo(lastCamDir.current) < 0.025) return;
+    lastCamDir.current.copy(dir);
+    setCamTick((t) => t + 1);
+  });
+
+  return (
+    <>
+      {runs.map((run, idx) => (
+        <Line
+          key={`${idx}-${run.isHidden ? 'h' : 'v'}`}
+          points={[mathToScene(run.p1), mathToScene(run.p2)]}
+          color={run.isHidden ? hiddenColor : color}
+          lineWidth={run.isHidden ? hiddenLineWidth : lineWidth}
+          dashed={run.isHidden}
+          dashSize={dashSize}
+          gapSize={gapSize}
+          onClick={onClick}
+        />
+      ))}
+    </>
   );
 };
 
@@ -1840,6 +1913,14 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     [scene3d.points, scene3d.planes, sliderScope]
   );
 
+  // Polyhedron face triangles for real-time auto-dashed occlusion of interior/behind segments & lines
+  const polyTriangles3D = useMemo(() => {
+    const netHiddenIds = new Set(
+      (scene3d.nets ?? []).filter((n) => n.visible).map((n) => n.polyhedronId)
+    );
+    return collectPolyhedronTriangles(scene3d.polyhedra, ptMap, netHiddenIds);
+  }, [scene3d.polyhedra, scene3d.nets, ptMap]);
+
   // All 3D segment / line / polyhedron-edge intersections that do not yet have a point sitting on them
   const openIntersections3D = useMemo(() => {
     const all = findScene3DIntersections(scene3d, ptMap);
@@ -2615,7 +2696,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         (surf) => surf.visible && <Surface3DRenderer key={surf.id} surface={surf} sliderScope={sliderScope} />
       )}
 
-      {/* Segments */}
+      {/* Segments (with automatic real-time dashed hidden-segment occlusion behind polyhedra!) */}
       {scene3d.segments.map((seg) => {
         if (!seg.visible) return null;
         const p1 = ptMap.get(seg.p1Id);
@@ -2625,15 +2706,27 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         const len = dist3(p1, p2);
         const isSel = selection.some((x) => x.domain === '3d' && x.type === 'segment' && x.id === seg.id);
         const segColor = isSel ? '#1D5CE5' : seg.color === '#0F1B2D' && isDark ? '#E2E8F0' : seg.color;
+        const hiddenSegColor = isSel
+          ? '#1D5CE5'
+          : seg.color === '#0F1B2D'
+          ? isDark
+            ? '#94A3B8'
+            : '#64748B'
+          : seg.color;
         return (
           <group key={seg.id}>
-            <Line
-              points={[mathToScene(p1), mathToScene(p2)]}
+            <OccludedLinear3DRenderer
+              p1={p1}
+              p2={p2}
+              mode={seg.style}
+              autoDashedGlobal={view.autoDashedHiddenEdges}
+              triangles={polyTriangles3D}
               color={segColor}
+              hiddenColor={hiddenSegColor}
               lineWidth={isSel ? 3.2 : 2.2}
-              dashed={seg.style === 'dashed'}
-              dashSize={0.2}
-              gapSize={0.13}
+              hiddenLineWidth={isSel ? 2.6 : 1.6}
+              dashSize={0.22}
+              gapSize={0.14}
               onClick={
                 activeTool3D === 'select' || activeTool3D === 'distance' || activeTool3D === 'angle'
                   ? (e) => {
@@ -2676,13 +2769,19 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         const pStart = add3(pt, scale3(nDir, -8));
         const pEnd = add3(pt, scale3(nDir, 8));
         const isSel = selection.some((x) => x.domain === '3d' && x.type === 'line' && x.id === line.id);
+        const lineColor = isSel ? '#1D5CE5' : line.color;
         return (
-          <Line
+          <OccludedLinear3DRenderer
             key={line.id}
-            points={[mathToScene(pStart), mathToScene(pEnd)]}
-            color={isSel ? '#1D5CE5' : line.color}
+            p1={pStart}
+            p2={pEnd}
+            mode={line.dashed ? 'dashed' : 'auto'}
+            autoDashedGlobal={view.autoDashedHiddenEdges}
+            triangles={polyTriangles3D}
+            color={lineColor}
+            hiddenColor={lineColor}
             lineWidth={isSel ? 3 : 2}
-            dashed={line.dashed}
+            hiddenLineWidth={isSel ? 2.4 : 1.55}
             dashSize={0.22}
             gapSize={0.14}
             onClick={

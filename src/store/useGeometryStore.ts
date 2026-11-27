@@ -2264,7 +2264,7 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
             ...s.scene3d,
             segments: [
               ...s.scene3d.segments,
-              { id: segId, name: `${p1.name}${p2.name}`, p1Id, p2Id, color: '#0F1B2D', style: 'solid', visible: true, showLength: true },
+              { id: segId, name: `${p1.name}${p2.name}`, p1Id, p2Id, color: '#0F1B2D', style: 'auto', visible: true, showLength: true },
             ],
           },
           toast: { text: hintMsg, tone: 'success' },
@@ -2651,7 +2651,7 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
           ...s.scene3d,
           segments: [
             ...s.scene3d.segments,
-            { id: uid('s3'), name: `${p1.name}${p2.name}`, p1Id: p1.id, p2Id: p2.id, color: '#0F1B2D', style: 'solid', visible: true, showLength: true },
+            { id: uid('s3'), name: `${p1.name}${p2.name}`, p1Id: p1.id, p2Id: p2.id, color: '#0F1B2D', style: 'auto', visible: true, showLength: true },
           ],
         },
         toast: { text: `Đã nối đoạn thẳng ${p1.name}${p2.name}`, tone: 'success' },
@@ -3312,7 +3312,7 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
         ...s.scene3d,
         segments: s.scene3d.segments.map((seg) =>
           seg.id === id
-            ? { ...seg, style: seg.style === 'solid' ? 'dashed' : seg.style === 'dashed' ? 'auto' : 'solid' }
+            ? { ...seg, style: seg.style === 'auto' ? 'dashed' : seg.style === 'dashed' ? 'solid' : 'auto' }
             : seg
         ),
       },

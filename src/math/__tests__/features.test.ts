@@ -8,6 +8,8 @@ import {
 } from '../geometry2d';
 import {
   clampAndSnapXY,
+  collectPolyhedronTriangles,
+  computeSegmentVisibilityRuns,
   findScene3DIntersections,
   intersectRayHorizontalPlaneZ,
   intersectTwoLinear3D,
@@ -395,5 +397,49 @@ describe('GeoGebra 3D Solids, Oxyz Semicolons, Function Calculus & Problem Secur
     expect(inters2.length).toBe(1);
     expect(inters2[0].pos[0]).toBeCloseTo(2, 4);
     expect(inters2[0].pos[1]).toBeCloseTo(1, 4);
+  });
+
+  it('auto-dashes segments hidden behind or inside polyhedra and turns them solid when viewed directly', () => {
+    // Build pyramid S.ABCD with base on z=0 and apex S(0, 0, 4)
+    const idA = useGeometryStore.getState().addPoint3D(-2, -2, 0, 'A');
+    const idB = useGeometryStore.getState().addPoint3D(2, -2, 0, 'B');
+    const idC = useGeometryStore.getState().addPoint3D(2, 2, 0, 'C');
+    const idD = useGeometryStore.getState().addPoint3D(-2, 2, 0, 'D');
+    useGeometryStore.getState().buildPolygonPyramid3D([idA, idB, idC, idD], [0, 0, 4]);
+
+    // Newly created 3D segments default to style: 'auto'
+    useGeometryStore.setState({
+      selection: [
+        { domain: '3d', type: 'point', id: idA },
+        { domain: '3d', type: 'point', id: idC },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('3d');
+    expect(useGeometryStore.getState().scene3d.segments[0].style).toBe('auto');
+
+    const st = useGeometryStore.getState().scene3d;
+    const ptMap = resolvePoints3D(st.points, st.planes, {});
+    const tris = collectPolyhedronTriangles(st.polyhedra, ptMap);
+
+    // 1. Viewing from standard above/front camera [8, 6, 5]: diagonals AC, BD & interior altitude OS are HIDDEN (dashed)!
+    const camAbove: [number, number, number] = [8, 6, 5];
+    const runsACAbove = computeSegmentVisibilityRuns([-2, -2, 0], [2, 2, 0], camAbove, tris);
+    expect(runsACAbove).toHaveLength(1);
+    expect(runsACAbove[0].isHidden).toBe(true);
+
+    const runsOSAbove = computeSegmentVisibilityRuns([0, 0, 0], [0, 0, 4], camAbove, tris);
+    expect(runsOSAbove).toHaveLength(1);
+    expect(runsOSAbove[0].isHidden).toBe(true);
+
+    // 2. Viewing from underneath the base [0, 0, -8]: diagonal AC is directly visible (SOLID)!
+    const runsACBelow = computeSegmentVisibilityRuns([-2, -2, 0], [2, 2, 0], [0, 0, -8], tris);
+    expect(runsACBelow).toHaveLength(1);
+    expect(runsACBelow[0].isHidden).toBe(false);
+
+    // 3. A segment sticking out from inside the pyramid to outside splits into mixed hidden + visible runs!
+    const runsMixed = computeSegmentVisibilityRuns([0, 0, 1], [6, 0, 1], [0, 8, 2], tris);
+    expect(runsMixed.length).toBeGreaterThanOrEqual(2);
+    expect(runsMixed.some((r) => r.isHidden)).toBe(true);
+    expect(runsMixed.some((r) => !r.isHidden)).toBe(true);
   });
 });
