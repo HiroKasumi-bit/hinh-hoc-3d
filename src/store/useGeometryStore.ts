@@ -36,6 +36,7 @@ import {
   intersectLines2D,
   intersectTwoLinear2D,
   lineFrom2Points2D,
+  ratioPoint2D,
   resolveLine2D,
   resolvePoints2D,
 } from '../math/geometry2d';
@@ -50,6 +51,7 @@ import {
   len3,
   normalize3,
   planeFrom3Points,
+  ratioPoint3,
   resolvePlaneEq,
   resolvePoints3D,
   scale3,
@@ -182,6 +184,16 @@ interface GeometryStore {
     label?: string,
     pointRefQuad?: [string, string, string, string]
   ) => string;
+  addPointOnEdge2D: (snap: {
+    pos: Vec2;
+    label: string;
+    t: number;
+    p1Id?: string;
+    p2Id?: string;
+    isSeg: boolean;
+    snappedRatioLabel?: string;
+  }) => string;
+  updatePoint2DRatio: (id: string, ratio: number, clampToSegment?: boolean) => void;
   movePoint2D: (id: string, x: number, y: number) => void;
   handleCanvas2DClick: (worldPos: Vec2, hitPointId?: string, hitLineId?: string) => void;
   addSpecialTriangleCenter2D: (kind: 'centroid' | 'orthocenter' | 'circumcenter' | 'incenter', pIds: [string, string, string]) => void;
@@ -198,6 +210,16 @@ interface GeometryStore {
     label?: string,
     pointRefQuad?: [string, string, string, string]
   ) => string;
+  addPointOnEdge3D: (snap: {
+    pos: Vec3;
+    label: string;
+    t: number;
+    p1Id?: string;
+    p2Id?: string;
+    isSeg: boolean;
+    snappedRatioLabel?: string;
+  }) => string;
+  updatePoint3DRatio: (id: string, ratio: number, clampToSegment?: boolean) => void;
   updatePoint3DCoords: (id: string, coords: Vec3) => void;
   updatePoints3DZBulk: (updates: Array<{ id: string; z: number }>) => void;
   handlePoint3DClick: (pointId: string, multi?: boolean) => Construction3DDragTarget | null;
@@ -1058,6 +1080,74 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
     return id;
   },
 
+  addPointOnEdge2D: (snap) => {
+    const state = get();
+    const ptMap = resolvePoints2D(state.scene2d.points, state.scene2d.lines);
+    for (const p of state.scene2d.points) {
+      if (!p.visible) continue;
+      const cur = ptMap.get(p.id) ?? [p.x, p.y];
+      if (dist2D(cur, snap.pos) < 0.06) {
+        set({ selection: [{ domain: '2d', type: 'point', id: p.id }] });
+        return p.id;
+      }
+    }
+    const id = uid('p2');
+    const ptName = nextPointName(state.scene2d.points, ['M', 'N', 'P', 'Q', 'E', 'F', 'K', 'H', 'I']);
+    get().pushHistory();
+    set((s) => ({
+      selection: [{ domain: '2d', type: 'point', id }],
+      scene2d: {
+        ...s.scene2d,
+        points: [
+          ...s.scene2d.points,
+          {
+            id,
+            name: ptName,
+            x: Number(snap.pos[0].toFixed(4)),
+            y: Number(snap.pos[1].toFixed(4)),
+            color: '#0891B2',
+            visible: true,
+            showLabel: true,
+            computed:
+              snap.p1Id && snap.p2Id
+                ? { kind: 'ratio', refs: [snap.p1Id, snap.p2Id], ratio: snap.t }
+                : undefined,
+          },
+        ],
+      },
+      toast: {
+        text: `Đã chấm điểm ${ptName} trên ${snap.label}${snap.snappedRatioLabel ? ` (${snap.snappedRatioLabel})` : ''}`,
+        tone: 'success',
+      },
+    }));
+    return id;
+  },
+
+  updatePoint2DRatio: (id, ratio, clampToSegment = true) =>
+    set((s) => {
+      const ptMap = resolvePoints2D(s.scene2d.points, s.scene2d.lines);
+      const clamped = clampToSegment
+        ? Math.max(0.02, Math.min(0.98, Number(ratio.toFixed(4))))
+        : Math.max(-20, Math.min(20, Number(ratio.toFixed(4))));
+      return {
+        scene2d: {
+          ...s.scene2d,
+          points: s.scene2d.points.map((p) => {
+            if (p.id !== id || p.computed?.kind !== 'ratio') return p;
+            const p1 = ptMap.get(p.computed.refs[0]);
+            const p2 = ptMap.get(p.computed.refs[1]);
+            const nextPos = p1 && p2 ? ratioPoint2D(p1, p2, clamped) : ([p.x, p.y] as Vec2);
+            return {
+              ...p,
+              x: Number(nextPos[0].toFixed(4)),
+              y: Number(nextPos[1].toFixed(4)),
+              computed: { ...p.computed, ratio: clamped },
+            };
+          }),
+        },
+      };
+    }),
+
   movePoint2D: (id, x, y) =>
     set((s) => ({
       scene2d: {
@@ -1381,6 +1471,78 @@ export const useGeometryStore = create<GeometryStore>((set, get) => ({
     }));
     return id;
   },
+
+  addPointOnEdge3D: (snap) => {
+    const state = get();
+    const scope = Object.fromEntries(state.sliders.map((sl) => [sl.name, sl.value]));
+    const ptMap = resolvePoints3D(state.scene3d.points, state.scene3d.planes, scope);
+    for (const p of state.scene3d.points) {
+      if (!p.visible) continue;
+      const cur = ptMap.get(p.id) ?? [p.x, p.y, p.z];
+      if (dist3(cur, snap.pos) < 0.06) {
+        set({ selection: [{ domain: '3d', type: 'point', id: p.id }] });
+        return p.id;
+      }
+    }
+    const id = uid('p3');
+    const ptName = nextPointName(state.scene3d.points, ['M', 'N', 'P', 'Q', 'E', 'F', 'K', 'H', 'I']);
+    get().pushHistory();
+    set((s) => ({
+      selection: [{ domain: '3d', type: 'point', id }],
+      scene3d: {
+        ...s.scene3d,
+        points: [
+          ...s.scene3d.points,
+          {
+            id,
+            name: ptName,
+            x: Number(snap.pos[0].toFixed(4)),
+            y: Number(snap.pos[1].toFixed(4)),
+            z: Number(snap.pos[2].toFixed(4)),
+            color: '#0891B2',
+            visible: true,
+            showLabel: true,
+            computed:
+              snap.p1Id && snap.p2Id
+                ? { kind: 'ratio', refs: [snap.p1Id, snap.p2Id], ratio: snap.t }
+                : undefined,
+          },
+        ],
+      },
+      toast: {
+        text: `Đã chấm điểm ${ptName} trên ${snap.label}${snap.snappedRatioLabel ? ` (${snap.snappedRatioLabel})` : ''}`,
+        tone: 'success',
+      },
+    }));
+    return id;
+  },
+
+  updatePoint3DRatio: (id, ratio, clampToSegment = true) =>
+    set((s) => {
+      const scope = Object.fromEntries(s.sliders.map((sl) => [sl.name, sl.value]));
+      const ptMap = resolvePoints3D(s.scene3d.points, s.scene3d.planes, scope);
+      const clamped = clampToSegment
+        ? Math.max(0.02, Math.min(0.98, Number(ratio.toFixed(4))))
+        : Math.max(-20, Math.min(20, Number(ratio.toFixed(4))));
+      return {
+        scene3d: {
+          ...s.scene3d,
+          points: s.scene3d.points.map((p) => {
+            if (p.id !== id || p.computed?.kind !== 'ratio') return p;
+            const p1 = ptMap.get(p.computed.refs[0]);
+            const p2 = ptMap.get(p.computed.refs[1]);
+            const nextPos = p1 && p2 ? ratioPoint3(p1, p2, clamped) : ([p.x, p.y, p.z] as Vec3);
+            return {
+              ...p,
+              x: Number(nextPos[0].toFixed(4)),
+              y: Number(nextPos[1].toFixed(4)),
+              z: Number(nextPos[2].toFixed(4)),
+              computed: { ...p.computed, ratio: clamped },
+            };
+          }),
+        },
+      };
+    }),
 
   updatePoint3DCoords: (id, [x, y, z]) =>
     set((s) => ({

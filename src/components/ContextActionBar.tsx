@@ -7,7 +7,7 @@ import { formatShortcutBadge } from '../types/shortcuts';
 import type { Segment3DSolidMode } from '../types/geometry';
 
 const TOOL_2D_HINTS: Record<string, string> = {
-  point: 'Chạm bất kỳ vị trí nào để chấm điểm mới',
+  point: 'Chạm bất kỳ vị trí, cạnh/đoạn thẳng hoặc giao điểm nào để chấm điểm mới',
   segment: 'Chọn lần lượt 2 điểm để nối đoạn thẳng',
   line: 'Chọn 2 điểm để dựng đường thẳng đi qua',
   vector: 'Chọn điểm gốc rồi điểm ngọn để vẽ vectơ',
@@ -20,7 +20,7 @@ const TOOL_2D_HINTS: Record<string, string> = {
 };
 
 const TOOL_3D_HINTS: Record<string, string> = {
-  point: 'Chạm mặt phẳng để đặt điểm · Nhấn giữ và kéo lên/xuống để nâng độ cao z',
+  point: 'Chạm mặt phẳng, cạnh khối (SA, BC...) hoặc giao điểm để chấm · Nhấn giữ kéo lên/xuống để chỉnh độ cao z',
   segment: 'Chấm 2 điểm nối đoạn · Chấm tiếp điểm thứ 3 tự dựng hình khối',
   line: 'Chạm 2 điểm để dựng đường thẳng không gian',
   vector: 'Chạm điểm gốc rồi điểm ngọn để vẽ vectơ 3D',
@@ -69,6 +69,8 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
   const shortcuts = useGeometryStore((s) => s.shortcuts);
   const openRenamePoint = useGeometryStore((s) => s.openRenamePoint);
   const updatePoint3DCoords = useGeometryStore((s) => s.updatePoint3DCoords);
+  const updatePoint3DRatio = useGeometryStore((s) => s.updatePoint3DRatio);
+  const updatePoint2DRatio = useGeometryStore((s) => s.updatePoint2DRatio);
   const pushHistory = useGeometryStore((s) => s.pushHistory);
 
   const createSegmentFromSelection = useGeometryStore((s) => s.createSegmentFromSelection);
@@ -312,13 +314,18 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
   if (actions.length === 0) {
     const renameKey = shortcuts.rename_point ? formatShortcutBadge(shortcuts.rename_point) : '';
 
-    // Single 2D point selected -> instant Rename pill!
+    // Single 2D point selected -> instant Rename pill (+ quick ratio pills if constrained to an edge)!
     if (domain === '2d' && selection.length === 1 && pts.length === 1) {
       const pt2 = scene2d.points.find((p) => p.id === pts[0].id);
       if (pt2) {
+        const isRatio2D = pt2.computed?.kind === 'ratio' && pt2.computed.refs.length === 2;
+        const edgeName2D = isRatio2D
+          ? `${scene2d.points.find((p) => p.id === pt2.computed!.refs[0])?.name ?? ''}${scene2d.points.find((p) => p.id === pt2.computed!.refs[1])?.name ?? ''}`
+          : '';
+        const curRatio2D = pt2.computed?.ratio ?? 0.5;
         return (
           <div
-            className={`pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[96%] -translate-x-1/2 flex-nowrap items-center gap-2 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs shadow-sm ${
+            className={`pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 text-xs shadow-sm sm:flex-nowrap sm:gap-2 ${
               isDark ? 'border-slate-700 bg-slate-900/95 text-slate-200' : 'border-[#DCE3EC] bg-white/96 text-[#0F1B2D]'
             }`}
           >
@@ -332,6 +339,36 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
               <span>Sửa tên</span>
               {renameKey && <kbd className="font-math hidden rounded bg-white/20 px-1 text-[10px] sm:inline">{renameKey}</kbd>}
             </button>
+            {isRatio2D && (
+              <div className="flex items-center gap-1">
+                <span className="text-[11px] font-medium text-[#0891B2]">
+                  Trên {edgeName2D} · t={formatNum(curRatio2D, 2)}
+                </span>
+                {[
+                  { label: '1/3', val: 1 / 3 },
+                  { label: '1/2', val: 0.5 },
+                  { label: '2/3', val: 2 / 3 },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    onClick={() => {
+                      pushHistory();
+                      updatePoint2DRatio(pt2.id, opt.val);
+                    }}
+                    className={`font-math rounded border px-1.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                      Math.abs(curRatio2D - opt.val) < 0.015
+                        ? 'border-[#0891B2] bg-[#0891B2] text-white'
+                        : isDark
+                        ? 'border-slate-700 bg-slate-800 hover:bg-slate-700'
+                        : 'border-slate-200 bg-[#F2F5F9] hover:bg-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
             <button type="button" onClick={clearSelection} className="shrink-0 rounded p-1 hover:bg-slate-200/50">
               <X className="h-3.5 w-3.5" />
             </button>
@@ -340,10 +377,15 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
       }
     }
 
-    // Single 3D point selected -> Rename + Z-height stepper!
+    // Single 3D point selected -> Rename + Z-height stepper (or quick edge-ratio pills for points on edges)!
     if (domain === '3d' && selection.length === 1 && pts.length === 1) {
       const selectedPt = scene3d.points.find((p) => p.id === pts[0].id);
       if (selectedPt) {
+        const isRatio3D = selectedPt.computed?.kind === 'ratio' && selectedPt.computed.refs.length === 2;
+        const edgeName3D = isRatio3D
+          ? `${scene3d.points.find((p) => p.id === selectedPt.computed!.refs[0])?.name ?? ''}${scene3d.points.find((p) => p.id === selectedPt.computed!.refs[1])?.name ?? ''}`
+          : '';
+        const curRatio3D = selectedPt.computed?.ratio ?? 0.5;
         const stepZ = (delta: number) => {
           pushHistory();
           const nextZ = Number((selectedPt.z + delta).toFixed(2));
@@ -365,6 +407,37 @@ export const ContextActionBar: React.FC<{ domain: '2d' | '3d' }> = ({ domain }) 
               <span>Sửa tên</span>
               {renameKey && <kbd className="font-math hidden rounded bg-white/20 px-1 text-[9.5px] sm:inline">{renameKey}</kbd>}
             </button>
+            {isRatio3D && (
+              <div className="flex items-center gap-1">
+                <span className="rounded bg-[#0891B2]/12 px-1.5 py-0.5 text-[11px] font-semibold text-[#0891B2]">
+                  ↔ Trên {edgeName3D} · t={formatNum(curRatio3D, 2)}
+                </span>
+                {[
+                  { label: '1/3', val: 1 / 3 },
+                  { label: '1/2', val: 0.5 },
+                  { label: '2/3', val: 2 / 3 },
+                ].map((opt) => (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    title={`Đặt điểm ${selectedPt.name} ở tỉ lệ ${opt.label} trên ${edgeName3D}`}
+                    onClick={() => {
+                      pushHistory();
+                      updatePoint3DRatio(selectedPt.id, opt.val);
+                    }}
+                    className={`font-math rounded border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                      Math.abs(curRatio3D - opt.val) < 0.015
+                        ? 'border-[#0891B2] bg-[#0891B2] text-white'
+                        : isDark
+                        ? 'border-slate-700 bg-slate-800 hover:bg-slate-700'
+                        : 'border-slate-200 bg-[#F2F5F9] hover:bg-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
             {!selectedPt.computed && (
               <>
                 <button

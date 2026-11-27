@@ -198,6 +198,163 @@ export function findScene2DIntersections(
   return results;
 }
 
+export interface EdgeSnap2DCandidate {
+  edgeKey: string;
+  label: string;
+  pos: Vec2;
+  t: number;
+  snappedRatioLabel?: string;
+  p1Id?: string;
+  p2Id?: string;
+  isSeg: boolean;
+}
+
+export function snapRatioClean2D(t: number): { t: number; ratioLabel?: string } {
+  if (Math.abs(t - 0.5) <= 0.035) return { t: 0.5, ratioLabel: 'Trung điểm · 1/2' };
+  if (Math.abs(t - 1 / 3) <= 0.025) return { t: 1 / 3, ratioLabel: '1/3' };
+  if (Math.abs(t - 2 / 3) <= 0.025) return { t: 2 / 3, ratioLabel: '2/3' };
+  return { t: Number(t.toFixed(3)) };
+}
+
+export function findClosestEdgeSnap2D(
+  scene: {
+    points: Point2D[];
+    segments: Segment2D[];
+    lines: Line2D[];
+    polygons: Polygon2D[];
+  },
+  ptMap: Map<string, Vec2>,
+  worldPos: Vec2,
+  tolWorld: number
+): EdgeSnap2DCandidate | null {
+  const ptNameById = new Map(scene.points.map((p) => [p.id, p.name]));
+  type Item2D = {
+    key: string;
+    label: string;
+    p1: Vec2;
+    p2: Vec2;
+    isSeg: boolean;
+    p1Id?: string;
+    p2Id?: string;
+  };
+  const items: Item2D[] = [];
+  const seenSegPairs = new Set<string>();
+
+  for (const seg of scene.segments) {
+    if (!seg.visible) continue;
+    const p1 = ptMap.get(seg.p1Id);
+    const p2 = ptMap.get(seg.p2Id);
+    if (!p1 || !p2) continue;
+    const pk = seg.p1Id < seg.p2Id ? `${seg.p1Id}|${seg.p2Id}` : `${seg.p2Id}|${seg.p1Id}`;
+    seenSegPairs.add(pk);
+    items.push({
+      key: `seg:${seg.id}`,
+      label: seg.name || `${ptNameById.get(seg.p1Id) ?? ''}${ptNameById.get(seg.p2Id) ?? ''}`,
+      p1,
+      p2,
+      isSeg: true,
+      p1Id: seg.p1Id,
+      p2Id: seg.p2Id,
+    });
+  }
+
+  for (const poly of scene.polygons) {
+    if (!poly.visible) continue;
+    for (let i = 0; i < poly.pointIds.length; i++) {
+      const id1 = poly.pointIds[i];
+      const id2 = poly.pointIds[(i + 1) % poly.pointIds.length];
+      const pk = id1 < id2 ? `${id1}|${id2}` : `${id2}|${id1}`;
+      if (seenSegPairs.has(pk)) continue;
+      seenSegPairs.add(pk);
+      const p1 = ptMap.get(id1);
+      const p2 = ptMap.get(id2);
+      if (!p1 || !p2) continue;
+      items.push({
+        key: `edge:${pk}`,
+        label: `${ptNameById.get(id1) ?? ''}${ptNameById.get(id2) ?? ''}`,
+        p1,
+        p2,
+        isSeg: true,
+        p1Id: id1,
+        p2Id: id2,
+      });
+    }
+  }
+
+  for (const line of scene.lines) {
+    if (!line.visible) continue;
+    if (line.p1Id && line.p2Id) {
+      const p1 = ptMap.get(line.p1Id);
+      const p2 = ptMap.get(line.p2Id);
+      if (p1 && p2) {
+        items.push({
+          key: `line:${line.id}`,
+          label: line.name,
+          p1,
+          p2,
+          isSeg: false,
+          p1Id: line.p1Id,
+          p2Id: line.p2Id,
+        });
+        continue;
+      }
+    }
+    const eq = resolveLine2D(line, ptMap);
+    const norm = Math.hypot(eq.a, eq.b);
+    if (norm > 1e-8) {
+      const x0 = (-eq.a * eq.c) / (norm * norm);
+      const y0 = (-eq.b * eq.c) / (norm * norm);
+      items.push({
+        key: `line:${line.id}`,
+        label: line.name,
+        p1: [x0, y0],
+        p2: [x0 - eq.b, y0 + eq.a],
+        isSeg: false,
+      });
+    }
+  }
+
+  let best: { item: Item2D; tRaw: number; pos: Vec2; dist: number } | null = null;
+  for (const item of items) {
+    const dx = item.p2[0] - item.p1[0];
+    const dy = item.p2[1] - item.p1[1];
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-9) continue;
+    const tRaw = ((worldPos[0] - item.p1[0]) * dx + (worldPos[1] - item.p1[1]) * dy) / lenSq;
+    if (item.isSeg && (tRaw < 0.04 || tRaw > 0.96)) continue;
+    const cx = item.p1[0] + tRaw * dx;
+    const cy = item.p1[1] + tRaw * dy;
+    const d = Math.hypot(worldPos[0] - cx, worldPos[1] - cy);
+    if (d <= tolWorld && (!best || d < best.dist)) {
+      best = { item, tRaw, pos: [cx, cy], dist: d };
+    }
+  }
+
+  if (!best) return null;
+  if (best.item.isSeg) {
+    const snapped = snapRatioClean2D(best.tRaw);
+    return {
+      edgeKey: best.item.key,
+      label: best.item.label,
+      pos: ratioPoint2D(best.item.p1, best.item.p2, snapped.t),
+      t: snapped.t,
+      snappedRatioLabel: snapped.ratioLabel,
+      p1Id: best.item.p1Id,
+      p2Id: best.item.p2Id,
+      isSeg: true,
+    };
+  }
+  return {
+    edgeKey: best.item.key,
+    label: best.item.label,
+    pos: best.pos,
+    t: Number(best.tRaw.toFixed(3)),
+    p1Id: best.item.p1Id,
+    p2Id: best.item.p2Id,
+    isSeg: false,
+  };
+}
+
 export function angle3Points2D(a: Vec2, vertex: Vec2, c: Vec2): number {
   const v1: Vec2 = [a[0] - vertex[0], a[1] - vertex[1]];
   const v2: Vec2 = [c[0] - vertex[0], c[1] - vertex[1]];

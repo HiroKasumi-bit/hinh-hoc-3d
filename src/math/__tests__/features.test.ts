@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { parseSmartInput } from '../parser';
 import {
   evalDerivative2D,
+  findClosestEdgeSnap2D,
   findFunctionIntersections2D,
   findScene2DIntersections,
   resolvePoints2D,
@@ -9,11 +10,14 @@ import {
 import {
   clampAndSnapXY,
   collectPolyhedronTriangles,
+  collectScene3DLinearEdges,
   computeSegmentVisibilityRuns,
   findScene3DIntersections,
   intersectRayHorizontalPlaneZ,
   intersectTwoLinear3D,
+  pickMagneticEdge3D,
   pickMagneticPoint3D,
+  projectRayOntoSegment3D,
   resolvePoints3D,
 } from '../geometry3d';
 import { useGeometryStore } from '../../store/useGeometryStore';
@@ -441,5 +445,97 @@ describe('GeoGebra 3D Solids, Oxyz Semicolons, Function Calculus & Problem Secur
     expect(runsMixed.length).toBeGreaterThanOrEqual(2);
     expect(runsMixed.some((r) => r.isHidden)).toBe(true);
     expect(runsMixed.some((r) => !r.isHidden)).toBe(true);
+  });
+
+  it('snaps directly onto 3D back edges (like SA) and 2D edges, creates dynamic ratio points, and slides along edges', () => {
+    // 1. Build pyramid S.ABCD with A(-2,-2,0) and S(0,0,4), so SA runs diagonally up from (-2,-2,0) to (0,0,4)
+    const idA = useGeometryStore.getState().addPoint3D(-2, -2, 0, 'A');
+    const idB = useGeometryStore.getState().addPoint3D(2, -2, 0, 'B');
+    const idC = useGeometryStore.getState().addPoint3D(2, 2, 0, 'C');
+    const idD = useGeometryStore.getState().addPoint3D(-2, 2, 0, 'D');
+    useGeometryStore.getState().buildPolygonPyramid3D([idA, idB, idC, idD], [0, 0, 4]);
+
+    const st3 = useGeometryStore.getState().scene3d;
+    const ptMap3 = resolvePoints3D(st3.points, st3.planes, {});
+    const edges3 = collectScene3DLinearEdges(st3, ptMap3);
+    const saEdge = edges3.find((e) => e.label === 'SA' || e.label === 'AS');
+    expect(saEdge).toBeDefined();
+
+    // Cast camera ray directly through midpoint of SA (-1, -1, 2) from default camera [8.8, 7.6, 6.2]
+    const camPos: [number, number, number] = [8.8, 7.6, 6.2];
+    const targetOnSA: [number, number, number] = [-1, -1, 2];
+    const rayDir: [number, number, number] = [
+      targetOnSA[0] - camPos[0],
+      targetOnSA[1] - camPos[1],
+      targetOnSA[2] - camPos[2],
+    ];
+    const proj = projectRayOntoSegment3D(camPos, rayDir, saEdge!.p1, saEdge!.p2, true);
+    expect(proj).not.toBeNull();
+    expect(proj!.t).toBeCloseTo(0.5, 4);
+    expect(proj!.pos[2]).toBeCloseTo(2, 4);
+
+    // pickMagneticEdge3D snaps cleanly onto SA (even when SA is the back dashed edge) & snaps near 0.5 to Trung điểm!
+    const picked = pickMagneticEdge3D({
+      edges: edges3,
+      rayOriginMath: camPos,
+      rayDirMath: rayDir,
+      pointerX: 640,
+      pointerY: 360,
+      projectToScreen: (pos) => {
+        // Simple orthographic-like projection centered on targetOnSA for deterministic screen check
+        const dx = (pos[0] - targetOnSA[0]) * 80;
+        const dy = (pos[2] - targetOnSA[2]) * 80;
+        return [640 + dx, 360 - dy];
+      },
+    });
+    expect(picked).not.toBeNull();
+    expect(picked!.label === 'SA' || picked!.label === 'AS').toBe(true);
+    expect(picked!.t).toBe(0.5);
+    expect(picked!.snappedRatioLabel).toContain('1/2');
+    expect(picked!.pos[2]).toBeCloseTo(2, 4);
+
+    // Ray aimed directly at vertex S (t ≈ 0 or 1) is ignored by edge snap so vertices keep priority!
+    const rayToS: [number, number, number] = [0 - camPos[0], 0 - camPos[1], 4 - camPos[2]];
+    expect(projectRayOntoSegment3D(camPos, rayToS, saEdge!.p1, saEdge!.p2, true)).toBeNull();
+
+    // Place dynamic point M on SA via store, verify deduplication, dynamic tracking when S moves, and updatePoint3DRatio
+    const mId = useGeometryStore.getState().addPointOnEdge3D(picked!);
+    expect(useGeometryStore.getState().addPointOnEdge3D(picked!)).toBe(mId);
+
+    const sPt = useGeometryStore.getState().scene3d.points.find((p) => p.name === 'S')!;
+    useGeometryStore.getState().updatePoint3DCoords(sPt.id, [0, 0, 6]);
+    let curMap = resolvePoints3D(useGeometryStore.getState().scene3d.points, [], {});
+    expect(curMap.get(mId)![2]).toBeCloseTo(3, 4); // midpoint of z=0 and z=6!
+
+    // Slide M along SA to t = 1/3 (z should move cleanly to 2 or 4 depending on endpoint order)
+    useGeometryStore.getState().updatePoint3DRatio(mId, 1 / 3);
+    curMap = resolvePoints3D(useGeometryStore.getState().scene3d.points, [], {});
+    const mSlid = curMap.get(mId)!;
+    const expectedZ = saEdge!.p1[2] > saEdge!.p2[2] ? 4 : 2;
+    expect(mSlid[2]).toBeCloseTo(expectedZ, 3);
+
+    // 2. 2D edge snapping & dynamic ratio sliding
+    const p2A = useGeometryStore.getState().addPoint2D(0, 0, 'A');
+    const p2B = useGeometryStore.getState().addPoint2D(6, 0, 'B');
+    useGeometryStore.setState({
+      selection: [
+        { domain: '2d', type: 'point', id: p2A },
+        { domain: '2d', type: 'point', id: p2B },
+      ],
+    });
+    useGeometryStore.getState().createSegmentFromSelection('2d');
+    const st2 = useGeometryStore.getState().scene2d;
+    const ptMap2 = resolvePoints2D(st2.points, st2.lines);
+    const snap2 = findClosestEdgeSnap2D(st2, ptMap2, [2.02, 0.08], 0.3);
+    expect(snap2).not.toBeNull();
+    expect(snap2!.t).toBeCloseTo(1 / 3, 4);
+    expect(snap2!.snappedRatioLabel).toBe('1/3');
+    const m2Id = useGeometryStore.getState().addPointOnEdge2D(snap2!);
+    useGeometryStore.getState().updatePoint2DRatio(m2Id, 0.5);
+    const map2After = resolvePoints2D(
+      useGeometryStore.getState().scene2d.points,
+      useGeometryStore.getState().scene2d.lines
+    );
+    expect(map2After.get(m2Id)![0]).toBeCloseTo(3, 4);
   });
 });

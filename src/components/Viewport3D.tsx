@@ -17,6 +17,7 @@ import {
   centroid3,
   clampAndSnapXY,
   collectPolyhedronTriangles,
+  collectScene3DLinearEdges,
   computePolyhedronEdgeVisibility,
   computeSegmentVisibilityRuns,
   cross3,
@@ -29,17 +30,22 @@ import {
   len3,
   mathToScene,
   normalize3,
+  pickMagneticEdge3D,
   pickMagneticIntersection3D,
   pickMagneticPoint3D,
   planeBasis,
   planeFrom3Points,
+  projectRayOntoSegment3D,
+  ratioPoint3,
   resolvePlaneEq,
   resolvePoints3D,
   scale3,
   sceneToMath,
   skewLinesDistance,
   slicePolyhedronByPlane,
+  snapRatioClean3D,
   sub3,
+  type EdgeSnap3DCandidate,
   type Intersection3DCandidate,
   type PolyhedronTriangle,
   type SegmentVisibilityRun,
@@ -84,7 +90,8 @@ interface ZDragSession {
   baseZ: number;
   floorZ: number;
   hudLabel: 'z' | 'h';
-  axis: 'xy' | 'z';
+  axis: 'xy' | 'z' | 'edge';
+  edgeRef?: { p1: Vec3; p2: Vec3; label: string; isSeg: boolean; initialRatio: number };
   grabOffsetX: number;
   grabOffsetY: number;
   wasAlreadySelected: boolean;
@@ -106,7 +113,9 @@ interface ZDragHud {
   displayVal: number;
   label: 'z' | 'h';
   mode: 'create' | 'adjust';
-  axis: 'xy' | 'z';
+  axis: 'xy' | 'z' | 'edge';
+  edgeLabel?: string;
+  ratioVal?: number;
 }
 
 // ==================== CAMERA CONTROLLER & PNG EXPORT BRIDGE ====================
@@ -359,6 +368,8 @@ const ZElevationGuide: React.FC<{ hud: ZDragHud; isDark: boolean }> = ({ hud, is
   const railMin = Math.min(-1.5, z - 2.5);
   const railMax = Math.max(5.5, z + 2.5);
   const isXY = axis === 'xy';
+  const isEdge = axis === 'edge';
+  const accentColor = isEdge ? '#0891B2' : isXY ? '#0284C7' : '#E06D1F';
 
   return (
     <group>
@@ -386,7 +397,7 @@ const ZElevationGuide: React.FC<{ hud: ZDragHud; isDark: boolean }> = ({ hud, is
             opacity={0.78}
           />
         </>
-      ) : (
+      ) : !isEdge ? (
         /* Subtle full vertical rail when dragging Z */
         <Line
           points={[mathToScene([x, y, railMin]), mathToScene([x, y, railMax])]}
@@ -395,30 +406,34 @@ const ZElevationGuide: React.FC<{ hud: ZDragHud; isDark: boolean }> = ({ hud, is
           transparent
           opacity={0.35}
         />
-      )}
+      ) : null}
 
       {/* Crisp dashed drop-line from ground (x,y,0) to (x,y,z) */}
       {Math.abs(z) > 0.01 && (
         <Line
           points={[mathToScene([x, y, 0]), mathToScene([x, y, z])]}
-          color={isXY ? '#0284C7' : '#E06D1F'}
-          lineWidth={isXY ? 1.8 : 2.6}
+          color={accentColor}
+          lineWidth={isXY || isEdge ? 1.8 : 2.6}
           dashed
           dashSize={0.16}
           gapSize={0.1}
         />
       )}
       {/* Ground projection footprint ring at (x, y, 0) */}
-      <Line points={ringPts} color={isXY ? '#0284C7' : '#E06D1F'} lineWidth={2} />
+      <Line points={ringPts} color={accentColor} lineWidth={2} />
       <mesh position={mathToScene([x, y, 0.01])}>
         <sphereGeometry args={[0.055, 12, 12]} />
-        <meshBasicMaterial color={isXY ? '#0284C7' : '#E06D1F'} />
+        <meshBasicMaterial color={accentColor} />
       </mesh>
       {/* Floating live readout */}
       <Label3D position={mathToScene([x, y + 0.55, z + 0.35])}>
         <div
           className={`font-math pointer-events-none select-none whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-bold shadow-md ${
-            isXY
+            isEdge
+              ? isDark
+                ? 'border-cyan-400 bg-slate-900/95 text-cyan-300'
+                : 'border-cyan-500 bg-cyan-50/98 text-cyan-900'
+              : isXY
               ? isDark
                 ? 'border-sky-400 bg-slate-900/95 text-sky-300'
                 : 'border-sky-500 bg-sky-50/98 text-sky-900'
@@ -427,11 +442,47 @@ const ZElevationGuide: React.FC<{ hud: ZDragHud; isDark: boolean }> = ({ hud, is
               : 'border-amber-500 bg-amber-50/98 text-amber-900'
           }`}
         >
-          {isXY
+          {isEdge
+            ? `↔ Trên ${hud.edgeLabel ?? ''} (t = ${formatNum(hud.ratioVal ?? 0.5, 2)})`
+            : isXY
             ? `↔ (${formatNum(x, 2)}; ${formatNum(y, 2)}; ${formatNum(z, 2)})`
             : `↕ ${hud.label} = ${formatNum(hud.displayVal, 2)}`}
         </div>
       </Label3D>
+    </group>
+  );
+};
+
+const EdgeSlideGizmo3D: React.FC<{ pos: Vec3; p1: Vec3; p2: Vec3 }> = ({ pos, p1, p2 }) => {
+  const dirMath = normalize3(sub3(p2, p1));
+  if (len3(dirMath) < 1e-6) return null;
+  const dirSceneVec = new THREE.Vector3(...mathToScene(dirMath)).normalize();
+  const qPos = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dirSceneVec);
+  const qNeg = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dirSceneVec.clone().negate());
+  const len = 0.5;
+  const pPlus = dirSceneVec.clone().multiplyScalar(len);
+  const pMinus = dirSceneVec.clone().multiplyScalar(-len);
+
+  return (
+    <group position={mathToScene(pos)}>
+      <Line
+        points={[
+          [pMinus.x, pMinus.y, pMinus.z],
+          [pPlus.x, pPlus.y, pPlus.z],
+        ]}
+        color="#0891B2"
+        lineWidth={2.4}
+        transparent
+        opacity={0.92}
+      />
+      <mesh position={[pPlus.x, pPlus.y, pPlus.z]} quaternion={qPos}>
+        <coneGeometry args={[0.056, 0.14, 10]} />
+        <meshBasicMaterial color="#0891B2" />
+      </mesh>
+      <mesh position={[pMinus.x, pMinus.y, pMinus.z]} quaternion={qNeg}>
+        <coneGeometry args={[0.056, 0.14, 10]} />
+        <meshBasicMaterial color="#0891B2" />
+      </mesh>
     </group>
   );
 };
@@ -1336,6 +1387,7 @@ const ConstructionPreview3D: React.FC<{
   ptMap: Map<string, Vec3>;
   hoveredPointId: string | null;
   hoveredIntersection: Intersection3DCandidate | null;
+  hoveredEdgeSnap: EdgeSnap3DCandidate | null;
   hoverGroundPos: Vec3 | null;
   snapToGrid: boolean;
   isDark: boolean;
@@ -1348,6 +1400,7 @@ const ConstructionPreview3D: React.FC<{
   ptMap,
   hoveredPointId,
   hoveredIntersection,
+  hoveredEdgeSnap,
   hoverGroundPos,
   snapToGrid,
   isDark,
@@ -1392,7 +1445,7 @@ const ConstructionPreview3D: React.FC<{
   useEffect(() => () => snapBaseFillGeo?.dispose(), [snapBaseFillGeo]);
 
   const groundRingPts = useMemo(() => {
-    if (activeTool3D === 'select' || !hoverGroundPos || hoveredPointId || hoveredIntersection) return null;
+    if (activeTool3D === 'select' || !hoverGroundPos || hoveredPointId || hoveredIntersection || hoveredEdgeSnap) return null;
     const pts: Array<[number, number, number]> = [];
     const r = 0.22;
     for (let i = 0; i <= 20; i++) {
@@ -1400,7 +1453,7 @@ const ConstructionPreview3D: React.FC<{
       pts.push(mathToScene([hoverGroundPos[0] + r * Math.cos(t), hoverGroundPos[1] + r * Math.sin(t), 0.015]));
     }
     return pts;
-  }, [activeTool3D, hoverGroundPos, hoveredPointId, hoveredIntersection]);
+  }, [activeTool3D, hoverGroundPos, hoveredPointId, hoveredIntersection, hoveredEdgeSnap]);
 
   if (activeTool3D === 'select') return null;
 
@@ -1408,6 +1461,8 @@ const ConstructionPreview3D: React.FC<{
     ? hoveredIntersection.pos
     : hoveredPointId
     ? ptMap.get(hoveredPointId) ?? hoverGroundPos
+    : hoveredEdgeSnap
+    ? hoveredEdgeSnap.pos
     : hoverGroundPos;
 
   const renderToolPreview = () => {
@@ -1864,6 +1919,8 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
   const selectItem = useGeometryStore((s) => s.selectItem);
   const addPoint3D = useGeometryStore((s) => s.addPoint3D);
   const addIntersectionPoint3D = useGeometryStore((s) => s.addIntersectionPoint3D);
+  const addPointOnEdge3D = useGeometryStore((s) => s.addPointOnEdge3D);
+  const updatePoint3DRatio = useGeometryStore((s) => s.updatePoint3DRatio);
   const updatePoint3DCoords = useGeometryStore((s) => s.updatePoint3DCoords);
   const updatePoints3DZBulk = useGeometryStore((s) => s.updatePoints3DZBulk);
   const pushHistory = useGeometryStore((s) => s.pushHistory);
@@ -1877,6 +1934,9 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
   const [hitboxHoverInter, setHitboxHoverInter] = useState<Intersection3DCandidate | null>(null);
   const [magneticHoverInter, setMagneticHoverInter] = useState<Intersection3DCandidate | null>(null);
   const hoveredIntersection = hitboxHoverInter ?? magneticHoverInter;
+  const [hitboxHoverEdge, setHitboxHoverEdge] = useState<EdgeSnap3DCandidate | null>(null);
+  const [magneticHoverEdge, setMagneticHoverEdge] = useState<EdgeSnap3DCandidate | null>(null);
+  const hoveredEdgeSnap = hitboxHoverEdge ?? magneticHoverEdge;
   const [hoverGroundPos, setHoverGroundPos] = useState<Vec3 | null>(null);
 
   const isPolygonClosingReady =
@@ -1893,6 +1953,8 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     setHitboxHoverPointId(null);
     setHitboxHoverInter(null);
     setMagneticHoverInter(null);
+    setHitboxHoverEdge(null);
+    setMagneticHoverEdge(null);
     return () => {
       document.body.style.cursor = 'auto';
     };
@@ -1921,6 +1983,12 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     return collectPolyhedronTriangles(scene3d.polyhedra, ptMap, netHiddenIds);
   }, [scene3d.polyhedra, scene3d.nets, ptMap]);
 
+  // All visible 3D edges, segments, and infinite lines for direct click-to-snap point placement (including back edges like SA!)
+  const scene3dEdges = useMemo(
+    () => collectScene3DLinearEdges(scene3d, ptMap),
+    [scene3d, ptMap]
+  );
+
   // All 3D segment / line / polyhedron-edge intersections that do not yet have a point sitting on them
   const openIntersections3D = useMemo(() => {
     const all = findScene3DIntersections(scene3d, ptMap);
@@ -1933,6 +2001,31 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       return true;
     });
   }, [scene3d, ptMap]);
+
+  const computeCameraRayMath = useCallback(
+    (
+      clientX: number,
+      clientY: number
+    ): { originMath: Vec3; dirMath: Vec3; rect: DOMRect; pointerX: number; pointerY: number } | null => {
+      const rect = gl.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const pointerX = clientX - rect.left;
+      const pointerY = clientY - rect.top;
+      const ndcX = (pointerX / rect.width) * 2 - 1;
+      const ndcY = -(pointerY / rect.height) * 2 + 1;
+      const raycaster = new THREE.Raycaster();
+      raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), camera);
+      const { origin, direction } = raycaster.ray;
+      return {
+        originMath: sceneToMath([origin.x, origin.y, origin.z]),
+        dirMath: sceneToMath([direction.x, direction.y, direction.z]),
+        rect,
+        pointerX,
+        pointerY,
+      };
+    },
+    [camera, gl]
+  );
 
   const raycastHorizontalPlaneXY = useCallback(
     (clientX: number, clientY: number, planeZ: number): [number, number] | null => {
@@ -1992,10 +2085,47 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
           label: session.hudLabel,
           mode: session.mode,
           axis: session.axis,
+          edgeLabel: session.edgeRef?.label,
+          ratioVal: session.edgeRef?.initialRatio,
         });
       }
 
       if (!session.activated) return;
+
+      if (session.axis === 'edge' && session.edgeRef) {
+        session.moved = true;
+        const ray = computeCameraRayMath(e.clientX, e.clientY);
+        if (!ray) return;
+        const proj = projectRayOntoSegment3D(
+          ray.originMath,
+          ray.dirMath,
+          session.edgeRef.p1,
+          session.edgeRef.p2,
+          session.edgeRef.isSeg,
+          session.edgeRef.isSeg ? [0.02, 0.98] : [-15, 15]
+        );
+        if (!proj) return;
+        const snap = useGeometryStore.getState().view.snapToGrid;
+        const nextT =
+          snap && session.edgeRef.isSeg
+            ? snapRatioClean3D(proj.t).t
+            : Number(proj.t.toFixed(3));
+        updatePoint3DRatio(session.pointId, nextT, session.edgeRef.isSeg);
+        const nextPos = ratioPoint3(session.edgeRef.p1, session.edgeRef.p2, nextT);
+        setZHud({
+          pointId: session.pointId,
+          x: nextPos[0],
+          y: nextPos[1],
+          z: nextPos[2],
+          displayVal: nextT,
+          label: 'z',
+          mode: session.mode,
+          axis: 'edge',
+          edgeLabel: session.edgeRef.label,
+          ratioVal: nextT,
+        });
+        return;
+      }
 
       if (session.axis === 'xy') {
         session.moved = true;
@@ -2089,10 +2219,15 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         window.clearTimeout(session.timerId);
       }
 
-      // Tap without drag on existing point: toggle XY <-> Z if already selected, otherwise select it!
+      // Tap without drag on existing point: toggle XY <-> Z if already selected (free point), otherwise select it!
       if (session.mode === 'adjust' && !session.activated && !session.moved) {
         suppressClickIdRef.current = session.pointId;
-        if (session.wasAlreadySelected && !session.isComputed && !(e.shiftKey || e.ctrlKey || e.metaKey)) {
+        if (
+          session.wasAlreadySelected &&
+          !session.isComputed &&
+          session.axis !== 'edge' &&
+          !(e.shiftKey || e.ctrlKey || e.metaKey)
+        ) {
           togglePointDragMode3D();
         } else {
           handlePoint3DClick(session.pointId, e.shiftKey || e.ctrlKey || e.metaKey);
@@ -2132,11 +2267,13 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     size.height,
     controlsRef,
     updatePoint3DCoords,
+    updatePoint3DRatio,
     updatePoints3DZBulk,
     pushHistory,
     handlePoint3DClick,
     togglePointDragMode3D,
     raycastHorizontalPlaneXY,
+    computeCameraRayMath,
   ]);
 
   // Attach optional hold-and-drag Z / height elevation right after creating a point, apex S, or box top face!
@@ -2270,6 +2407,39 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     if (dragTarget) attachCreateZDrag(dragTarget, nativeEvent, false);
   };
 
+  // Screen-space magnetic picker for ANY 3D edge/segment/line (including occluded back edges like SA!)
+  const findMagneticEdgeFromEvent = useCallback(
+    (nativeEvent: PointerEvent): EdgeSnap3DCandidate | null => {
+      if (scene3dEdges.length === 0) return null;
+      const ray = computeCameraRayMath(nativeEvent.clientX, nativeEvent.clientY);
+      if (!ray) return null;
+      const { originMath, dirMath, rect, pointerX, pointerY } = ray;
+      return pickMagneticEdge3D({
+        edges: scene3dEdges,
+        rayOriginMath: originMath,
+        rayDirMath: dirMath,
+        pointerX,
+        pointerY,
+        isTouch: nativeEvent.pointerType === 'touch',
+        projectToScreen: (pos) => {
+          const p = new THREE.Vector3(...mathToScene(pos)).project(camera);
+          if (p.z < -1 || p.z > 1) return null;
+          return [((p.x + 1) / 2) * rect.width, ((-p.y + 1) / 2) * rect.height];
+        },
+      });
+    },
+    [scene3dEdges, computeCameraRayMath, camera]
+  );
+
+  const handleEdgeSnap3DClick = (edgeSnap: EdgeSnap3DCandidate, nativeEvent: PointerEvent) => {
+    const ptId = addPointOnEdge3D(edgeSnap);
+    setHitboxHoverEdge(null);
+    setMagneticHoverEdge(null);
+    if (activeTool3D === 'point') return;
+    const dragTarget = handlePoint3DClick(ptId, false);
+    if (dragTarget) attachCreateZDrag(dragTarget, nativeEvent, false);
+  };
+
   // Ground plane interaction for both 'point' tool and all 3D construction tools!
   const handleGroundPointerDown = (e: ThreeEvent<PointerEvent>) => {
     if (activeTool3D === 'select') return;
@@ -2287,6 +2457,12 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     }
 
     if (activeTool3D === 'point') {
+      // Priority #2 in Point tool: snap directly onto any 3D edge/segment/line (e.g. back edge SA!) before falling to z=0!
+      const edgeHit = hitboxHoverEdge ?? findMagneticEdgeFromEvent(e.nativeEvent);
+      if (edgeHit) {
+        handleEdgeSnap3DClick(edgeHit, e.nativeEvent);
+        return;
+      }
       const x = snapGroundVal(rawMath[0]);
       const y = snapGroundVal(rawMath[1]);
       const newId = addPoint3D(x, y, 0);
@@ -2295,11 +2471,18 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       return;
     }
 
-    // Check magnetic point capture BEFORE snapping to grid so clicks on/near point A never drift to a neighbor cell!
+    // Check magnetic point capture BEFORE snapping to edges/grid so clicks on/near point A never drift!
     const nearId = hitboxHoverPointId ?? findMagneticPointFromEvent(e.nativeEvent, rawGroundPos);
     if (nearId) {
       const dragTarget = handlePoint3DClick(nearId, false);
       if (dragTarget) attachCreateZDrag(dragTarget, e.nativeEvent, false);
+      return;
+    }
+
+    // Check magnetic 3D edge/segment/line snap so construction tools (Đoạn, Mặt phẳng, Thiết diện...) can place vertices straight onto SA/SB/BC!
+    const edgeHit = hitboxHoverEdge ?? findMagneticEdgeFromEvent(e.nativeEvent);
+    if (edgeHit) {
+      handleEdgeSnap3DClick(edgeHit, e.nativeEvent);
       return;
     }
 
@@ -2320,13 +2503,24 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
     if (interHit) {
       setMagneticHoverInter(interHit);
       setMagneticHoverPointId(null);
+      setMagneticHoverEdge(null);
       document.body.style.cursor = 'pointer';
     } else {
       setMagneticHoverInter(null);
       const magId = findMagneticPointFromEvent(e.nativeEvent, rawGroundPos);
-      setMagneticHoverPointId(magId);
-      if (!hitboxHoverPointId && !hitboxHoverInter) {
-        document.body.style.cursor = magId ? 'pointer' : 'crosshair';
+      if (magId) {
+        setMagneticHoverPointId(magId);
+        setMagneticHoverEdge(null);
+        if (!hitboxHoverPointId && !hitboxHoverInter) {
+          document.body.style.cursor = 'pointer';
+        }
+      } else {
+        setMagneticHoverPointId(null);
+        const edgeHit = findMagneticEdgeFromEvent(e.nativeEvent);
+        setMagneticHoverEdge(edgeHit);
+        if (!hitboxHoverPointId && !hitboxHoverInter && !hitboxHoverEdge) {
+          document.body.style.cursor = edgeHit ? 'pointer' : 'crosshair';
+        }
       }
     }
     setHoverGroundPos([snapGroundVal(rawMath[0]), snapGroundVal(rawMath[1]), 0]);
@@ -2380,7 +2574,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       return;
     }
 
-    // Select or Point tool: immediate XY plane drag (default), Shift/Z-mode or 220ms hold-to-lift Z!
+    // Select or Point tool: immediate XY plane drag (default), along-edge sliding for ratio points, or Shift/Z-mode/220ms hold-to-lift Z!
     if (controlsRef.current) controlsRef.current.enabled = false;
 
     const wasAlreadySelected =
@@ -2390,8 +2584,38 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       selection[0].type === 'point' &&
       selection[0].id === pointId;
 
-    const initialAxis: 'xy' | 'z' =
-      e.nativeEvent.shiftKey || (wasAlreadySelected && pointDragMode3D === 'z') ? 'z' : 'xy';
+    const ptObj = scene3d.points.find((p) => p.id === pointId);
+    let edgeRef: ZDragSession['edgeRef'];
+    if (activeTool3D === 'select' && ptObj?.computed?.kind === 'ratio' && ptObj.computed.refs.length === 2) {
+      const [r0, r1] = ptObj.computed.refs;
+      const ep1 = ptMap.get(r0);
+      const ep2 = ptMap.get(r1);
+      if (ep1 && ep2) {
+        const n1 = scene3d.points.find((p) => p.id === r0)?.name ?? '';
+        const n2 = scene3d.points.find((p) => p.id === r1)?.name ?? '';
+        const isInfiniteLine =
+          scene3d.lines.some(
+            (l) => l.visible && ((l.p1Id === r0 && l.p2Id === r1) || (l.p1Id === r1 && l.p2Id === r0))
+          ) &&
+          !scene3d.segments.some(
+            (s) => s.visible && ((s.p1Id === r0 && s.p2Id === r1) || (s.p1Id === r1 && s.p2Id === r0))
+          );
+        edgeRef = {
+          p1: ep1,
+          p2: ep2,
+          label: `${n1}${n2}`,
+          isSeg: !isInfiniteLine,
+          initialRatio: ptObj.computed.ratio ?? 0.5,
+        };
+      }
+    }
+
+    const effectiveIsComputed = edgeRef ? false : isComputed;
+    const initialAxis: 'xy' | 'z' | 'edge' = edgeRef
+      ? 'edge'
+      : e.nativeEvent.shiftKey || (wasAlreadySelected && pointDragMode3D === 'z')
+      ? 'z'
+      : 'xy';
     const startHit = raycastHorizontalPlaneXY(e.nativeEvent.clientX, e.nativeEvent.clientY, pos[2]);
     const grabOffsetX = startHit ? pos[0] - startHit[0] : 0;
     const grabOffsetY = startHit ? pos[1] - startHit[1] : 0;
@@ -2405,10 +2629,11 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       floorZ: 0,
       hudLabel: 'z',
       axis: initialAxis,
+      edgeRef,
       grabOffsetX,
       grabOffsetY,
       wasAlreadySelected,
-      isComputed,
+      isComputed: effectiveIsComputed,
       startClientX: e.nativeEvent.clientX,
       startClientY: e.nativeEvent.clientY,
       pointerId: e.nativeEvent.pointerId,
@@ -2418,7 +2643,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       timerId: null,
     };
 
-    if (!isComputed && initialAxis === 'xy') {
+    if (!effectiveIsComputed && initialAxis === 'xy') {
       session.timerId = window.setTimeout(() => {
         if (dragRef.current !== session) return;
         session.axis = 'z';
@@ -2502,6 +2727,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
             setHoverGroundPos(null);
             setMagneticHoverPointId(null);
             setMagneticHoverInter(null);
+            setMagneticHoverEdge(null);
           }}
         >
           <planeGeometry args={[28, 28]} />
@@ -2518,6 +2744,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         ptMap={ptMap}
         hoveredPointId={hoveredPointId}
         hoveredIntersection={hoveredIntersection}
+        hoveredEdgeSnap={hoveredEdgeSnap}
         hoverGroundPos={hoverGroundPos}
         snapToGrid={view.snapToGrid}
         isDark={isDark}
@@ -2527,6 +2754,133 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
           }
         }}
       />
+
+      {/* Invisible 3D Edge/Segment/Line Hit Cylinders: works over empty sky, behind translucent faces (e.g. SA), and on touchscreens! */}
+      {activeTool3D !== 'select' &&
+        scene3dEdges.map((edge) => {
+          let start = edge.p1;
+          let end = edge.p2;
+          if (!edge.isSeg) {
+            const d = normalize3(sub3(edge.p2, edge.p1));
+            if (len3(d) < 1e-6) return null;
+            start = add3(edge.p1, scale3(d, -8));
+            end = add3(edge.p1, scale3(d, 8));
+          } else {
+            const fullLen = dist3(edge.p1, edge.p2);
+            if (fullLen < 0.25) return null;
+            const trim = fullLen > 0.85 ? 0.3 : fullLen * 0.22;
+            const d = normalize3(sub3(edge.p2, edge.p1));
+            start = add3(edge.p1, scale3(d, trim));
+            end = add3(edge.p2, scale3(d, -trim));
+          }
+          const cylLen = dist3(start, end);
+          if (cylLen < 0.12) return null;
+          const midScene = mathToScene([
+            (start[0] + end[0]) / 2,
+            (start[1] + end[1]) / 2,
+            (start[2] + end[2]) / 2,
+          ]);
+          const dirScene = new THREE.Vector3(...mathToScene(sub3(end, start))).normalize();
+          const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dirScene);
+
+          return (
+            <mesh
+              key={`hit-${edge.key}`}
+              position={midScene}
+              quaternion={quat}
+              onPointerMove={(e) => {
+                e.stopPropagation();
+                const interHit = findMagneticIntersectionFromEvent(e.nativeEvent);
+                if (interHit) {
+                  setHitboxHoverInter(interHit);
+                  setHitboxHoverEdge(null);
+                  setMagneticHoverEdge(null);
+                  document.body.style.cursor = 'pointer';
+                  return;
+                }
+                setHitboxHoverInter(null);
+                const ptHit = findMagneticPointFromEvent(e.nativeEvent);
+                if (ptHit) {
+                  setMagneticHoverPointId(ptHit);
+                  setHitboxHoverEdge(null);
+                  setMagneticHoverEdge(null);
+                  document.body.style.cursor = 'pointer';
+                  return;
+                }
+                setMagneticHoverPointId(null);
+                const snap = findMagneticEdgeFromEvent(e.nativeEvent);
+                setHitboxHoverEdge(snap);
+                document.body.style.cursor = snap ? 'pointer' : 'crosshair';
+              }}
+              onPointerOut={() => {
+                setHitboxHoverEdge((cur) => (cur?.edgeKey === edge.key ? null : cur));
+                document.body.style.cursor = 'auto';
+              }}
+              onPointerDown={(e) => {
+                if (e.nativeEvent.button !== 0 && e.nativeEvent.pointerType === 'mouse') return;
+                e.stopPropagation();
+                const interHit = hitboxHoverInter ?? findMagneticIntersectionFromEvent(e.nativeEvent);
+                if (interHit) {
+                  handleIntersection3DClick(interHit, e.nativeEvent);
+                  return;
+                }
+                const nearPtId = hitboxHoverPointId ?? findMagneticPointFromEvent(e.nativeEvent);
+                if (nearPtId) {
+                  if (activeTool3D === 'point') {
+                    selectItem({ domain: '3d', type: 'point', id: nearPtId }, false);
+                  } else {
+                    const dragTarget = handlePoint3DClick(nearPtId, false);
+                    if (dragTarget) attachCreateZDrag(dragTarget, e.nativeEvent, false);
+                  }
+                  return;
+                }
+                const edgeHit = findMagneticEdgeFromEvent(e.nativeEvent) ?? hitboxHoverEdge;
+                if (edgeHit) {
+                  handleEdgeSnap3DClick(edgeHit, e.nativeEvent);
+                }
+              }}
+            >
+              <cylinderGeometry args={[0.3, 0.3, cylLen, 8, 1, true]} />
+              <meshBasicMaterial transparent opacity={0} depthWrite={false} side={THREE.DoubleSide} />
+            </mesh>
+          );
+        })}
+
+      {/* Live cyan magnetic snap preview dot + badge directly on hovered 3D edge/segment/line */}
+      {activeTool3D !== 'select' && !hoveredPointId && !hoveredIntersection && hoveredEdgeSnap && (
+        <group>
+          {Math.abs(hoveredEdgeSnap.pos[2]) > 0.08 && (
+            <Line
+              points={[
+                mathToScene([hoveredEdgeSnap.pos[0], hoveredEdgeSnap.pos[1], 0]),
+                mathToScene(hoveredEdgeSnap.pos),
+              ]}
+              color="#0891B2"
+              lineWidth={1.5}
+              dashed
+              dashSize={0.14}
+              gapSize={0.09}
+              transparent
+              opacity={0.7}
+            />
+          )}
+          <group position={mathToScene(hoveredEdgeSnap.pos)}>
+            <mesh>
+              <sphereGeometry args={[0.115, 16, 16]} />
+              <meshStandardMaterial color="#0891B2" emissive="#06B6D4" emissiveIntensity={0.75} />
+            </mesh>
+            <mesh>
+              <sphereGeometry args={[0.22, 16, 16]} />
+              <meshBasicMaterial color="#22D3EE" transparent opacity={0.34} depthWrite={false} />
+            </mesh>
+            <Label3D position={[0, 0.34, 0]}>
+              <span className="pointer-events-none select-none whitespace-nowrap rounded bg-[#0891B2] px-2 py-0.5 text-[10.5px] font-bold text-white shadow-md">
+                • Trên {hoveredEdgeSnap.label} ({hoveredEdgeSnap.snappedRatioLabel ?? `t = ${formatNum(hoveredEdgeSnap.t, 2)}`})
+              </span>
+            </Label3D>
+          </group>
+        </group>
+      )}
 
       {/* Interactive 3D Intersection Snap Targets (works floating at any z & on mobile taps!) */}
       {activeTool3D !== 'select' &&
@@ -2584,7 +2938,7 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
       {/* Active live XY / Z guide crosshairs, rail & ground drop-line */}
       {zHud && <ZElevationGuide hud={zHud} isDark={isDark} />}
 
-      {/* GeoGebra-style XY / Z directional gizmo on selected free 3D point */}
+      {/* GeoGebra-style XY / Z directional gizmo (or along-edge slide arrows for edge-constrained ratio points) */}
       {activeTool3D === 'select' &&
         !zHud &&
         selection.length === 1 &&
@@ -2592,8 +2946,15 @@ const Scene3DContent: React.FC<{ controlsRef: React.RefObject<OrbitControlsImpl 
         selection[0].type === 'point' &&
         (() => {
           const selPt = scene3d.points.find((p) => p.id === selection[0].id);
-          if (!selPt || !selPt.visible || selPt.computed) return null;
+          if (!selPt || !selPt.visible) return null;
           const pos = ptMap.get(selPt.id) ?? [selPt.x, selPt.y, selPt.z];
+          if (selPt.computed?.kind === 'ratio' && selPt.computed.refs.length === 2) {
+            const ep1 = ptMap.get(selPt.computed.refs[0]);
+            const ep2 = ptMap.get(selPt.computed.refs[1]);
+            if (ep1 && ep2) return <EdgeSlideGizmo3D pos={pos} p1={ep1} p2={ep2} />;
+            return null;
+          }
+          if (selPt.computed) return null;
           return <PointMoveGizmo3D pos={pos} mode={pointDragMode3D} />;
         })()}
 

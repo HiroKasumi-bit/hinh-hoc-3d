@@ -896,7 +896,7 @@ export interface Intersection3DCandidate {
   pointRefQuad?: [string, string, string, string];
 }
 
-interface Linear3DItem {
+export interface LinearEdge3D {
   key: string;
   label: string;
   p1: Vec3;
@@ -907,9 +907,10 @@ interface Linear3DItem {
 }
 
 /**
- * Find all geometric intersections between visible 3D segments, lines, and polyhedron edges.
+ * Collect all visible 3D linear elements (segments, polyhedron edges, and infinite lines),
+ * deduplicating shared point pairs between segments and polyhedron edges.
  */
-export function findScene3DIntersections(
+export function collectScene3DLinearEdges(
   scene: {
     points: Point3D[];
     segments: Segment3D[];
@@ -917,9 +918,9 @@ export function findScene3DIntersections(
     polyhedra: Polyhedron3D[];
   },
   ptMap: Map<string, Vec3>
-): Intersection3DCandidate[] {
+): LinearEdge3D[] {
   const ptNameById = new Map(scene.points.map((p) => [p.id, p.name]));
-  const items: Linear3DItem[] = [];
+  const items: LinearEdge3D[] = [];
   const seenSegPairs = new Set<string>();
 
   for (const seg of scene.segments) {
@@ -938,6 +939,31 @@ export function findScene3DIntersections(
       p1Id: seg.p1Id,
       p2Id: seg.p2Id,
     });
+  }
+
+  for (const poly of scene.polyhedra) {
+    if (!poly.visible) continue;
+    for (const face of poly.faces) {
+      for (let i = 0; i < face.length; i++) {
+        const id1 = face[i];
+        const id2 = face[(i + 1) % face.length];
+        const pairKey = id1 < id2 ? `${id1}|${id2}` : `${id2}|${id1}`;
+        if (seenSegPairs.has(pairKey)) continue;
+        seenSegPairs.add(pairKey);
+        const p1 = ptMap.get(id1);
+        const p2 = ptMap.get(id2);
+        if (!p1 || !p2) continue;
+        items.push({
+          key: `edge:${pairKey}`,
+          label: `${ptNameById.get(id1) ?? ''}${ptNameById.get(id2) ?? ''}`,
+          p1,
+          p2,
+          isSeg: true,
+          p1Id: id1,
+          p2Id: id2,
+        });
+      }
+    }
   }
 
   for (const line of scene.lines) {
@@ -967,30 +993,22 @@ export function findScene3DIntersections(
     }
   }
 
-  for (const poly of scene.polyhedra) {
-    if (!poly.visible) continue;
-    for (const face of poly.faces) {
-      for (let i = 0; i < face.length; i++) {
-        const id1 = face[i];
-        const id2 = face[(i + 1) % face.length];
-        const pairKey = id1 < id2 ? `${id1}|${id2}` : `${id2}|${id1}`;
-        if (seenSegPairs.has(pairKey)) continue;
-        seenSegPairs.add(pairKey);
-        const p1 = ptMap.get(id1);
-        const p2 = ptMap.get(id2);
-        if (!p1 || !p2) continue;
-        items.push({
-          key: `edge:${pairKey}`,
-          label: `${ptNameById.get(id1) ?? ''}${ptNameById.get(id2) ?? ''}`,
-          p1,
-          p2,
-          isSeg: true,
-          p1Id: id1,
-          p2Id: id2,
-        });
-      }
-    }
-  }
+  return items;
+}
+
+/**
+ * Find all geometric intersections between visible 3D segments, lines, and polyhedron edges.
+ */
+export function findScene3DIntersections(
+  scene: {
+    points: Point3D[];
+    segments: Segment3D[];
+    lines: Line3D[];
+    polyhedra: Polyhedron3D[];
+  },
+  ptMap: Map<string, Vec3>
+): Intersection3DCandidate[] {
+  const items = collectScene3DLinearEdges(scene, ptMap);
 
   const results: Intersection3DCandidate[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -1019,6 +1037,133 @@ export function findScene3DIntersections(
     }
   }
   return results;
+}
+
+export interface EdgeSnap3DCandidate {
+  edgeKey: string;
+  label: string;
+  pos: Vec3;
+  t: number;
+  snappedRatioLabel?: string;
+  p1Id?: string;
+  p2Id?: string;
+  isSeg: boolean;
+}
+
+export function snapRatioClean3D(t: number): { t: number; ratioLabel?: string } {
+  if (Math.abs(t - 0.5) <= 0.035) return { t: 0.5, ratioLabel: 'Trung điểm · 1/2' };
+  if (Math.abs(t - 1 / 3) <= 0.025) return { t: 1 / 3, ratioLabel: '1/3' };
+  if (Math.abs(t - 2 / 3) <= 0.025) return { t: 2 / 3, ratioLabel: '2/3' };
+  return { t: Number(t.toFixed(3)) };
+}
+
+/**
+ * Closest point on a 3D segment or infinite line to a camera ray (both in Vietnamese math coordinates).
+ */
+export function projectRayOntoSegment3D(
+  rayOriginMath: Vec3,
+  rayDirMath: Vec3,
+  p1: Vec3,
+  p2: Vec3,
+  isSeg: boolean,
+  clampRange?: [number, number]
+): { pos: Vec3; t: number; rayDist: number } | null {
+  const v = sub3(p2, p1);
+  const v2 = dot3(v, v);
+  const r2 = dot3(rayDirMath, rayDirMath);
+  if (v2 < 1e-10 || r2 < 1e-10) return null;
+
+  const res = skewLinesDistance(rayOriginMath, rayDirMath, p1, v);
+  if (res.isParallel) return null;
+
+  const rayT = dot3(sub3(res.h1, rayOriginMath), rayDirMath) / r2;
+  if (!Number.isFinite(rayT) || rayT <= 0.1) return null;
+
+  const tRaw = dot3(sub3(res.h2, p1), v) / v2;
+  if (!Number.isFinite(tRaw)) return null;
+
+  if (clampRange) {
+    const t = Math.max(clampRange[0], Math.min(clampRange[1], tRaw));
+    const pos = ratioPoint3(p1, p2, t);
+    return { pos, t, rayDist: res.distance };
+  }
+
+  if (isSeg) {
+    if (tRaw < 0.03 || tRaw > 0.97) return null;
+    return { pos: res.h2, t: tRaw, rayDist: res.distance };
+  }
+
+  if (Math.abs(res.h2[0]) > 25 || Math.abs(res.h2[1]) > 25 || Math.abs(res.h2[2]) > 25) {
+    return null;
+  }
+  return { pos: res.h2, t: tRaw, rayDist: res.distance };
+}
+
+/**
+ * Screen-space magnetic picker for any 3D segment, polyhedron edge (including occluded back edges like SA),
+ * or infinite line directly from camera ray + pointer screen coordinates.
+ */
+export function pickMagneticEdge3D(params: {
+  edges: LinearEdge3D[];
+  rayOriginMath: Vec3;
+  rayDirMath: Vec3;
+  projectToScreen: (pos: Vec3) => [number, number] | null;
+  pointerX: number;
+  pointerY: number;
+  isTouch?: boolean;
+}): EdgeSnap3DCandidate | null {
+  const { edges, rayOriginMath, rayDirMath, projectToScreen, pointerX, pointerY, isTouch = false } = params;
+  const maxPx = isTouch ? 24 : 16;
+
+  let bestEdge: LinearEdge3D | null = null;
+  let bestPos: Vec3 | null = null;
+  let bestT = 0;
+  let bestPx = maxPx;
+  let bestCamDist = Infinity;
+
+  for (const edge of edges) {
+    const proj = projectRayOntoSegment3D(rayOriginMath, rayDirMath, edge.p1, edge.p2, edge.isSeg);
+    if (!proj) continue;
+    const screen = projectToScreen(proj.pos);
+    if (!screen) continue;
+    const dPx = Math.hypot(screen[0] - pointerX, screen[1] - pointerY);
+    if (dPx > maxPx) continue;
+    const camDist = dist3(rayOriginMath, proj.pos);
+
+    const significantlyCloserPx = dPx < bestPx - 4;
+    const tiedPxCloserCam = Math.abs(dPx - bestPx) <= 4 && camDist < bestCamDist;
+    if (!bestEdge || significantlyCloserPx || tiedPxCloserCam) {
+      bestEdge = edge;
+      bestPos = proj.pos;
+      bestT = proj.t;
+      bestPx = dPx;
+      bestCamDist = camDist;
+    }
+  }
+
+  if (!bestEdge || !bestPos) return null;
+  if (bestEdge.isSeg) {
+    const snapped = snapRatioClean3D(bestT);
+    return {
+      edgeKey: bestEdge.key,
+      label: bestEdge.label,
+      pos: ratioPoint3(bestEdge.p1, bestEdge.p2, snapped.t),
+      t: snapped.t,
+      snappedRatioLabel: snapped.ratioLabel,
+      p1Id: bestEdge.p1Id,
+      p2Id: bestEdge.p2Id,
+      isSeg: true,
+    };
+  }
+  return {
+    edgeKey: bestEdge.key,
+    label: bestEdge.label,
+    pos: bestPos,
+    t: Number(bestT.toFixed(3)),
+    p1Id: bestEdge.p1Id,
+    p2Id: bestEdge.p2Id,
+    isSeg: false,
+  };
 }
 
 export function pickMagneticIntersection3D(params: {

@@ -9,12 +9,15 @@ import {
   dist2D,
   distPointToLine2D,
   evalDerivative2D,
+  findClosestEdgeSnap2D,
   findFunctionIntersections2D,
   findScene2DIntersections,
   formatNum,
   polygonArea2D,
   resolveLine2D,
   resolvePoints2D,
+  snapRatioClean2D,
+  type EdgeSnap2DCandidate,
   type Intersection2DCandidate,
 } from '../math/geometry2d';
 import type { Vec2 } from '../types/geometry';
@@ -48,6 +51,8 @@ export const Canvas2D: React.FC = () => {
   const pendingIds = useGeometryStore((s) => s.pendingIds);
   const handleCanvas2DClick = useGeometryStore((s) => s.handleCanvas2DClick);
   const addIntersectionPoint2D = useGeometryStore((s) => s.addIntersectionPoint2D);
+  const addPointOnEdge2D = useGeometryStore((s) => s.addPointOnEdge2D);
+  const updatePoint2DRatio = useGeometryStore((s) => s.updatePoint2DRatio);
   const movePoint2D = useGeometryStore((s) => s.movePoint2D);
   const pushHistory = useGeometryStore((s) => s.pushHistory);
 
@@ -57,8 +62,9 @@ export const Canvas2D: React.FC = () => {
   const [hoverPointId, setHoverPointId] = useState<string | null>(null);
 
   const dragRef = useRef<{
-    kind: 'none' | 'pan' | 'point' | 'pinch';
+    kind: 'none' | 'pan' | 'point' | 'edgePoint' | 'pinch';
     pointId?: string;
+    edgeRef?: { p1: Vec2; p2: Vec2 };
     startScreenX: number;
     startScreenY: number;
     startCx: number;
@@ -206,6 +212,14 @@ export const Canvas2D: React.FC = () => {
       return best;
     },
     [openIntersections2D, worldToScreen]
+  );
+
+  const findEdgeSnap2D = useCallback(
+    (sx: number, sy: number): EdgeSnap2DCandidate | null => {
+      const worldPos = screenToWorld(sx, sy);
+      return findClosestEdgeSnap2D(scene2d, ptMap, worldPos, 14 / cam.scale);
+    },
+    [scene2d, ptMap, screenToWorld, cam.scale]
   );
 
   // ==================== MAIN CANVAS RENDER ====================
@@ -949,6 +963,38 @@ export const Canvas2D: React.FC = () => {
       }
     }
 
+    // 11a-bis. Live 2D edge/segment/line magnetic snap preview when placing points or constructing
+    if (activeTool2D !== 'select' && !hoverPointId && hoverWorld && dragRef.current.kind === 'none') {
+      const [hsx, hsy] = worldToScreen(hoverWorld[0], hoverWorld[1]);
+      const snappedInter = findIntersectionSnap2D(hsx, hsy);
+      if (!snappedInter) {
+        const edgeHit = findEdgeSnap2D(hsx, hsy);
+        if (edgeHit) {
+          const [ex, ey] = worldToScreen(edgeHit.pos[0], edgeHit.pos[1]);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(ex, ey, 12, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(8, 145, 178, 0.22)';
+          ctx.fill();
+          ctx.strokeStyle = '#0891B2';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(ex, ey, 5.2, 0, Math.PI * 2);
+          ctx.fillStyle = '#0891B2';
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.8;
+          ctx.fill();
+          ctx.stroke();
+
+          const ratioTag = edgeHit.snappedRatioLabel ?? `t = ${formatNum(edgeHit.t, 2)}`;
+          drawBadge(ctx, `• Trên ${edgeHit.label} (${ratioTag})`, ex, ey - 18, '#0891B2', isDark);
+          ctx.restore();
+        }
+      }
+    }
+
     // 11b. Live 2D function curve snap & coordinate drop-lines on hover
     if (!hoverPointId && hoverWorld && dragRef.current.kind === 'none' && scene2d.functions.length > 0) {
       const [, cursorSy] = worldToScreen(hoverWorld[0], hoverWorld[1]);
@@ -1087,6 +1133,7 @@ export const Canvas2D: React.FC = () => {
     findCurveSnap,
     openIntersections2D,
     findIntersectionSnap2D,
+    findEdgeSnap2D,
   ]);
 
   // ==================== POINTER EVENTS ====================
@@ -1151,6 +1198,24 @@ export const Canvas2D: React.FC = () => {
         dragRef.current = { kind: 'point', pointId: hitPt, startScreenX: sx, startScreenY: sy, startCx: cam.cx, startCy: cam.cy, moved: false };
         return;
       }
+      if (pt && pt.computed?.kind === 'ratio' && pt.computed.refs.length === 2) {
+        const p1 = ptMap.get(pt.computed.refs[0]);
+        const p2 = ptMap.get(pt.computed.refs[1]);
+        if (p1 && p2) {
+          pushHistory();
+          dragRef.current = {
+            kind: 'edgePoint',
+            pointId: hitPt,
+            edgeRef: { p1, p2 },
+            startScreenX: sx,
+            startScreenY: sy,
+            startCx: cam.cx,
+            startCy: cam.cy,
+            moved: false,
+          };
+          return;
+        }
+      }
     }
 
     if (activeTool2D !== 'select') {
@@ -1161,6 +1226,16 @@ export const Canvas2D: React.FC = () => {
           handleCanvas2DClick(interHit.pos, ptId, undefined);
         }
         return;
+      }
+      if (!hitPt) {
+        const edgeHit = findEdgeSnap2D(sx, sy);
+        if (edgeHit) {
+          const ptId = addPointOnEdge2D(edgeHit);
+          if (activeTool2D !== 'point') {
+            handleCanvas2DClick(edgeHit.pos, ptId, undefined);
+          }
+          return;
+        }
       }
     }
 
@@ -1213,6 +1288,23 @@ export const Canvas2D: React.FC = () => {
       return;
     }
 
+    if (dragRef.current.kind === 'edgePoint' && dragRef.current.pointId && dragRef.current.edgeRef) {
+      const dx = sx - dragRef.current.startScreenX;
+      const dy = sy - dragRef.current.startScreenY;
+      if (Math.hypot(dx, dy) > 3) dragRef.current.moved = true;
+      const { p1, p2 } = dragRef.current.edgeRef;
+      const vx = p2[0] - p1[0];
+      const vy = p2[1] - p1[1];
+      const lenSq = vx * vx + vy * vy;
+      if (lenSq > 1e-9) {
+        const tRaw = ((w[0] - p1[0]) * vx + (w[1] - p1[1]) * vy) / lenSq;
+        const clamped = Math.max(0.02, Math.min(0.98, tRaw));
+        const nextT = view.snapToGrid ? snapRatioClean2D(clamped).t : Number(clamped.toFixed(3));
+        updatePoint2DRatio(dragRef.current.pointId, nextT, true);
+      }
+      return;
+    }
+
     setHoverPointId(findHitPoint(sx, sy));
   };
 
@@ -1224,7 +1316,8 @@ export const Canvas2D: React.FC = () => {
       dragRef.current = { kind: 'none', startScreenX: 0, startScreenY: 0, startCx: 0, startCy: 0, moved: false };
     }
 
-    if (!d.moved && (d.kind === 'pan' || d.kind === 'point')) {
+    if (!d.moved && (d.kind === 'pan' || d.kind === 'point' || d.kind === 'edgePoint')) {
+      const hitPt = findHitPoint(sx, sy);
       if (activeTool2D !== 'select') {
         const interHit = findIntersectionSnap2D(sx, sy);
         if (interHit) {
@@ -1234,8 +1327,17 @@ export const Canvas2D: React.FC = () => {
           }
           return;
         }
+        if (!hitPt) {
+          const edgeHit = findEdgeSnap2D(sx, sy);
+          if (edgeHit) {
+            const ptId = addPointOnEdge2D(edgeHit);
+            if (activeTool2D !== 'point') {
+              handleCanvas2DClick(edgeHit.pos, ptId, undefined);
+            }
+            return;
+          }
+        }
       }
-      const hitPt = findHitPoint(sx, sy);
       const hitLine = findHitLine(sx, sy);
       handleCanvas2DClick(resolveClickCoord(sx, sy, hitPt), hitPt ?? undefined, hitLine ?? undefined);
     }
